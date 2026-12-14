@@ -805,7 +805,9 @@ static void install_crash_trace(void)
         ? (AddVectoredExceptionHandlerFn)GetProcAddress(
             kernel32, "AddVectoredExceptionHandler")
         : NULL;
+#ifndef NDEBUG
     if (set_filter) set_filter(win32_unhandled_exception);
+#endif
     if (add_handler) add_handler(1, win32_vectored_exception);
 }
 
@@ -2806,7 +2808,7 @@ static HANDLE arm32_log_open_file(void)
     DWORD length;
     HANDLE file;
 
-    length = GetFullPathNameW(L"win32craft.log", MAX_PATH, path, NULL);
+    length = GetFullPathNameW(HOST_LOG_PATH, MAX_PATH, path, NULL);
     if (length && length < MAX_PATH) {
         arm32_log_rotate(path);
         file = CreateFileW(path, 4 /* FILE_APPEND_DATA */, 3 /* share read|write */, NULL, 4 /* OPEN_ALWAYS */,
@@ -2820,7 +2822,7 @@ static HANDLE arm32_log_open_file(void)
     length = GetTempPathW(MAX_PATH, temp);
     if (length && length + 16 < MAX_PATH) {
         lstrcpyW(path, temp);
-        lstrcatW(path, L"win32craft.log");
+        lstrcatW(path, HOST_LOG_PATH);
         arm32_log_rotate(path);
         file = CreateFileW(path, 4, 3, NULL, 4, 0x80, NULL);
         if (file != INVALID_HANDLE_VALUE) {
@@ -2834,6 +2836,9 @@ static HANDLE arm32_log_open_file(void)
 
 static void log_line(const char *text)
 {
+#ifdef NDEBUG
+    return;
+#endif
     static volatile LONG diagnostics = -1;
     static HANDLE volatile log_file = INVALID_HANDLE_VALUE;
     static volatile LONG open_lock;
@@ -14680,6 +14685,9 @@ static LONG CALLBACK win32_vectored_exception(EXCEPTION_POINTERS *details)
             return -1; /* EXCEPTION_CONTINUE_EXECUTION */
         }
     }
+#ifdef NDEBUG
+    return EXCEPTION_CONTINUE_SEARCH; /* Keep the FMOD guard-page handling above. */
+#endif
     if (code != 0xe06d7363 && code != 0xc0000409) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -19001,7 +19009,9 @@ static BOOL install_arm32_iat_hooks(BYTE *image)
     if (!arm32_feature_level_resolved) Win32CraftParseHostOptions();
     log_pointer("ARM32 IAT hooks: game image base", image);
 
+#ifndef NDEBUG
     if (!install_exception_trace(image, ARM_CHAT_XBOX_EXCEPTION_TRACE_IAT)) optional_ok = FALSE;
+#endif
     activation_ok = install_activation_redirect(image, ARM_PE_IMPORTS_ACTIVATION_FACTORY_IAT);
     if (activation_ok) {
         Win32CraftActivationDispatcher = win32_get_activation_factory;
@@ -22839,6 +22849,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
 extern DWORD WINAPI GetTickCount(void);
 extern DWORD WINAPI GetModuleFileNameW(HMODULE, LPWSTR, DWORD);
 extern BOOL WINAPI SetCurrentDirectoryW(LPCWSTR);
+#ifdef UNFETTER_WRAPPER
+#include "win32_host_arm32_marker.h"
+#endif
 extern BOOL WINAPI SetEnvironmentVariableA(LPCSTR, LPCSTR);
 extern BOOL WINAPI TerminateProcess(HANDLE, UINT);
 extern DWORD WINAPI GetCurrentProcessId(void);
@@ -23102,7 +23115,7 @@ static void arm32_boot_start_watchdog(void)
 
 static BOOL arm32_boot_log_file_writable(DWORD *error_out)
 {
-    HANDLE file = CreateFileW(L"win32craft.log", GENERIC_WRITE,
+    HANDLE file = CreateFileW(HOST_LOG_PATH, GENERIC_WRITE,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                               ARM32_BOOT_OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
@@ -23137,9 +23150,11 @@ static void arm32_boot_setup_paths_and_log(void)
     DWORD length;
     DWORD temp_length;
 
+#ifndef NDEBUG
     if (!GetEnvironmentVariableA("WIN32CRAFT_DEBUG", NULL, 0)) {
         debug_forced = SetEnvironmentVariableA("WIN32CRAFT_DEBUG", "1") != 0;
     }
+#endif
     original_cwd[0] = 0;
     if (!GetCurrentDirectoryW(MAX_PATH, original_cwd)) original_cwd[0] = 0;
     length = GetModuleFileNameW(NULL, exe_dir, MAX_PATH);
@@ -23164,6 +23179,9 @@ static void arm32_boot_setup_paths_and_log(void)
     } else {
         lstrcpyW(package_path, L".");
     }
+#ifdef NDEBUG
+    return;
+#endif
     log_ok = arm32_boot_log_file_writable(&probe_error);
     if (!log_ok) {
         temp_length = GetTempPathW(MAX_PATH, temp_dir);
@@ -23327,6 +23345,9 @@ static int arm32_boot_identify_image(BYTE *image)
  * slowest: shader compilation, pack loading) */
 static void arm32_boot_note_frame(LONG frame, DWORD loop_start, DWORD frame_ms)
 {
+#ifdef NDEBUG
+    return;
+#endif
     static LONG next_periodic = 600;
     static LONG slow_logged;
     BOOL milestone = frame <= 3 || frame == 5 || frame == 10 || frame == 30 || frame == 60 || frame == 120 ||
@@ -23372,28 +23393,36 @@ static int arm32_boot_run_loop(HWND window)
         refresh_relative_mouse_from_client_128();
         update_mouse_capture(window);
         if (!quit_requested) {
+            int quit;
+#ifndef NDEBUG
             LONG frame = InterlockedIncrement(&arm32_boot_frames_started);
             DWORD frame_start = GetTickCount();
-            int quit;
 
             if (frame <= 3) {
                 wsprintfA(line, "frame %ld: entering render_game_target_128", (long)frame);
                 log_line(line);
             }
+#endif
             quit = render_game_target_128();    /* appmain contract: nonzero = the game asked to quit */
+#ifndef NDEBUG
             InterlockedIncrement(&arm32_boot_frames_done);
             arm32_boot_note_frame(frame, loop_start, GetTickCount() - frame_start);
+#endif
             if (quit) {
                 /* appmain facts: AppMain::update_frame returned MinecraftGame+9 (quit requested).  The frame function
                  * also posts WM_CLOSE once; WM_QUIT makes the exit independent of the window state. */
                 quit_requested = TRUE;
+#ifndef NDEBUG
                 wsprintfA(line, "game requested quit after frame %ld: posting WM_QUIT", (long)frame);
                 log_line(line);
+#endif
                 PostQuitMessage(0);
             }
         }
+#ifndef NDEBUG
         InterlockedIncrement(&arm32_boot_loop_passes);
         InterlockedIncrement(&arm32_boot_progress);
+#endif
         /* Yield without adding a 1 ms software frame cap. */
         Sleep(0);
     }
@@ -23469,14 +23498,18 @@ int WINAPI Win32Bootstrap(void)
     arm32_boot_start_tick = GetTickCount();
     game115_main_thread_id = GetCurrentThreadId();   /* log_115_main_thread_context() (watchdog) snapshots this thread */
     arm32_boot_setup_paths_and_log();
+#ifndef NDEBUG
     arm32_boot_log_os_version();
     arm32_boot_start_watchdog();
+#endif
 
     /* first, so that a fault in the PE parsing / option code below is traced too (needs game_image, set above) */
     arm32_boot_step("crash trace");
     install_crash_trace();
     log_line("crash trace installed (unhandled + vectored exception handlers)");
+#ifndef NDEBUG
     arm32_install_abort_traps();
+#endif
 
     if (host_is_0104) return x104_bootstrap(image);   /* Minecraft PE 0.10.4.40: everything else below is the 1.2.8 path */
 
@@ -23492,7 +23525,9 @@ int WINAPI Win32Bootstrap(void)
 
     arm32_boot_step("host options");
     Win32CraftParseHostOptions();
+#ifndef NDEBUG
     arm32_boot_log_startup_summary(image);
+#endif
 
     /* The first HSTRING call resolves combase/wintypes lazily and runs the "HSTRING self-test" (api_compat.c): do it now, on
      * the main thread outside any loader lock and before a game or FMOD thread can race for it; its PASSED/FAILED line is

@@ -198,9 +198,13 @@ static int x104_boot_fail(int code, const char *what)
     x104_logf("X104 bootstrap FAILED at step '%s': %s -> process exit code %d", arm32_boot_step_name, what, code);
     arm32_boot_watchdog_stop = 1;
     arm32_boot_narrow(log_path, sizeof(log_path), Win32CraftLogPathW);
-    wsprintfA(message, "Win32Craft could not start %s (error %d at step '%s').\n\n%s\n\nLog file: %s", x104_profile->title, code, arm32_boot_step_name, what,
+#ifdef NDEBUG
+    wsprintfA(message, HOST_BRAND " could not start %s (error %d at step '%s').\n\n%s", x104_profile->title, code, arm32_boot_step_name, what);
+#else
+    wsprintfA(message, HOST_BRAND " could not start %s (error %d at step '%s').\n\n%s\n\nLog file: %s", x104_profile->title, code, arm32_boot_step_name, what,
               log_path[0] ? log_path : "(none)");
-    MessageBoxA(NULL, message, "Win32Craft", 0x00000010u | 0x00010000u);
+#endif
+    MessageBoxA(NULL, message, x104_profile_box_caption(), 0x00000010u | 0x00010000u);
     log_line("X104 bootstrap: terminating the process after the failure");
     TerminateProcess(GetCurrentProcess(), (UINT)code);
     return code;
@@ -828,7 +832,13 @@ static HWND x104_create_window(HINSTANCE instance)
               (long)(work.bottom - work.top), (long)work.left, (long)work.top, frame_w, frame_h, client_w, client_h, width, height, x, y,
               x104.opt_window_explicit ? " [--window given]" : "", x104.opt_fullscreen ? " [fullscreen]" : "");
     arm32_boot_step("create window");
-    window = CreateWindowExW(0, klass.lpszClassName, x104_profile->window_title, style, x, y, width, height, NULL, NULL, instance, NULL);
+    {
+        LPCWSTR title = x104_profile->window_title;
+#ifdef UNFETTER_WRAPPER
+        if (x104_profile != &x104_profile_mcpe0104) title = unfetter_window_title(title);
+#endif
+        window = CreateWindowExW(0, klass.lpszClassName, title, style, x, y, width, height, NULL, NULL, instance, NULL);
+    }
     if (!window) {
         x104_logf("X104 CreateWindowExW failed, GetLastError=%lu", (unsigned long)GetLastError());
         return NULL;
@@ -904,7 +914,7 @@ static int x104_bootstrap(BYTE *image)
     lstrcpyW(x104.game_root, package_path);
     host_is_0104 = TRUE;
     game_image = image;
-    x104_logf("X104: Win32Craft %s (Windows Phone 8.1 XAML build) ARM32 host, built %s %s, thread %04lx = UI thread", x104_profile->title, __DATE__, __TIME__,
+    x104_logf("X104: " HOST_BRAND " %s (Windows Phone 8.1 XAML build) ARM32 host, built %s %s, thread %04lx = UI thread", x104_profile->title, __DATE__, __TIME__,
               (unsigned long)x104.main_thread_id);
 
     arm32_boot_step("X104 identify image");

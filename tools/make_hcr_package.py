@@ -3,13 +3,13 @@
 
 Extracts the APPX, drops AppxSignature.p7x, applies the host bootstrap
 (.d3imp import section, the CRT call at file 0x119690, the trampoline at
-file 0x11A350) and the coin-pack queue patch, then adds win32craft.dll,
+file 0x11A350) and the coin-pack queue patch, then adds UnFetterWrapper.DLL,
 AutoModificator with config.json, the Open-Saves-Folder helper and the
-.Win32Craft marker.
+.UnFetterWrapper marker.
 
-The executable is named Win32Craft.HillClimbRacing.exe. The stock
+The executable is named UnFetterWrapper.HillClimbRacing.exe. The stock
 HillClimbRacing.WindowsPhone.exe is removed: .WindowsPhone is omitted and
-the name is not shortened to HCR. Win32Craft.HillClimbRacing.exe.orig is
+the name is not shortened to HCR. UnFetterWrapper.HillClimbRacing.exe.orig is
 the same exe after the bootstrap and before the coin patch, so
 AutoModificator can turn the coin switch off.
 
@@ -26,7 +26,7 @@ import zipfile
 from pathlib import Path
 
 import hcr_coins
-from mcbe_package import remove_p7x_files, write_game_marker
+from mcbe_package import remove_p7x_files
 from saves_folder import write_saves_helper
 
 HERE = Path(__file__).resolve().parent
@@ -50,7 +50,7 @@ BOOTSTRAP_EDITS = (
     (0x18C, bytes.fromhex("90")),
     (0x208, bytes.fromhex("60")),
     (0x2F0, bytes.fromhex("2e6433696d70")),
-    (0x2F8, bytes.fromhex("c401")),
+    (0x2F8, bytes.fromhex("d801")),
     (0x2FD, bytes.fromhex("801c")),
     (0x301, bytes.fromhex("02")),
     (0x305, bytes.fromhex("381c")),
@@ -78,7 +78,12 @@ BOOTSTRAP_TAIL = bytes.fromhex(
 def apply_bootstrap(exe: bytearray) -> None:
     for offset, data in BOOTSTRAP_EDITS:
         exe[offset:offset + len(data)] = data
-    exe += BOOTSTRAP_TAIL
+    # Keep the ILT, IAT and bootstrap literal at their original RVAs.
+    tail = bytearray(BOOTSTRAP_TAIL)
+    tail[0x174:0x178] = (0x1C81C4).to_bytes(4, 'little')
+    tail[0x190:0x1A0] = bytes(16)
+    tail[0x1C4:0x1D8] = b'UnFetterWrapper.DLL\0'
+    exe += tail
 
 
 def build(appx: Path, out: Path, dll: Path, am: Path | None, runtime: Path | None, force: bool) -> None:
@@ -100,7 +105,7 @@ def build(appx: Path, out: Path, dll: Path, am: Path | None, runtime: Path | Non
     (out / EXE_NAME).write_bytes(exe)
     (out / (EXE_NAME + ".orig")).write_bytes(original)
     print("exe %s (%s); bootstrap copy is %s.orig" % (EXE_NAME, state, EXE_NAME))
-    shutil.copy2(dll, out / "win32craft.dll")
+    shutil.copy2(dll, out / "UnFetterWrapper.DLL")
     if am is not None:
         shutil.copy2(am, out / "Auto_Modificator_llvm_ARM32.exe")
     hcr_coins.write_config(out / "config.json")
@@ -115,18 +120,14 @@ def build(appx: Path, out: Path, dll: Path, am: Path | None, runtime: Path | Non
                 print("runtime %s" % path.name)
     for path in remove_p7x_files(out):
         print("removed %s" % path.relative_to(out))
-    write_game_marker(out, MARKER_TEXT)
-    marker = (out / ".Win32Craft").read_bytes()
-    if marker != MARKER_TEXT.encode("ascii"):
-        raise SystemExit("marker bytes are %r" % marker)
+    (out / ".UnFetterWrapper").write_bytes((MARKER_TEXT + "\n").encode("ascii"))
     created = write_saves_helper(out, DATA_SUBDIR, GAME_TITLE)
-    print("marker .Win32Craft; helper %s" % ", ".join(created))
+    print("marker .UnFetterWrapper; helper %s" % ", ".join(created))
     bat = out / "run-fl91.bat"
     bat.write_bytes(
         b"@echo off\r\n"
         b"cd /d \"%~dp0\"\r\n"
-        b"if exist win32craft.log move /y win32craft.log win32craft.log.prev >nul\r\n"
-        b"start \"\" Win32Craft.HillClimbRacing.exe\r\n"
+        b"start \"\" UnFetterWrapper.HillClimbRacing.exe\r\n"
     )
     print("launch run-fl91.bat")
 

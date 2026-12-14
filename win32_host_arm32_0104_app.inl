@@ -1502,7 +1502,7 @@ static HRESULT x104_app_start_failed(void *callback, int code, const char *messa
 {
     x104_logf("X104 app: FATAL: %s - Application::Start returns WITHOUT a UI loop (exit code %d recorded)", message, code);
     x104.exit_code = code;
-    MessageBoxA(NULL, message, "Win32Craft", X104_APP_MB_ICONERROR);
+    MessageBoxA(NULL, message, x104_profile_box_caption(), X104_APP_MB_ICONERROR);
     x104_raw_release(callback);
     return S_OK;
 }

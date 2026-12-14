@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lep's World 3 (GPU, VNC 5902)
+Comment=UnFetterWrapper ARM32 / Wine / Mesa KGSL
+Exec=lxterminal --command="/home/MaxRM/WinTest/scripts/leps-world3.sh --gpu"
+Icon=applications-games
+Terminal=false
+Categories=Game;

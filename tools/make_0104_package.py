@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Assemble the ready-to-run device package of a Windows Phone 8.1 game on the x104 host for Win32Craft ARM32:
-Minecraft PE 0.10.4.40 (default, --game 0104) or REDCON 1 1.3.0.0 (--game redcon; output dist-redcon\\REDCON_1.3.0.0_ARM32_Win32Craft).
+Minecraft PE 0.10.4.40 (default, --game 0104) or REDCON 1 1.3.0.0 (--game redcon; output dist-redcon\\REDCON_1.3.0.0_ARM32_UnFetterWrapper).
 
     python tools\\make_0104_package.py                 patch + assemble from the existing dist-arm32\\win32craft.dll
     python tools\\make_0104_package.py --game redcon   the same for REDCON 1 (game folder Redcon_1.3.0.0_ARM next to the repo files, WIN32CRAFT_GAME_DIR_REDCON)
@@ -97,8 +97,7 @@ Target devices: Surface RT / Surface 2 class (Direct3D feature level 9_1), Windo
 2. FIRST: double-click  start_selftest.bat  .  It checks every host fake (ABI, values) before the game and shows "all checks passed" or "FAILURES".
    Then double-click  start.bat  (or  {exe}  directly).  The window opens when the game has built its UI (a few seconds), the game compiles its shaders
    (several seconds, black or empty window meanwhile) and then shows the main menu.
-3. LOG: win32craft.log is written next to the exe (or in %TEMP% if the folder is read-only).  If anything goes wrong - nothing starts, black window,
-   crash, freeze, no input, no sound - close the game and send me win32craft.log (and win32craft.log.old if it exists) plus a short note of what you saw.
+3. Only diagnostic builds write win32craft.log next to the exe or in %TEMP%.
    STARTUP ERRORS ("missing DLL", "procedure entry point ... could not be located"): run  loadcheck.exe  from this folder.  It checks every DLL import of the
    game exe, the host and the VC++ runtimes against your Windows in one go and writes loadcheck.txt - send that file too.
 4. Options (start*.bat show the useful ones):
@@ -143,7 +142,7 @@ REDCON_BATCHES = [
     ("start_trace.bat", "--trace-fakes", "log every call of the chatty host fakes (very large log)"),
 ]
 
-REDCON_README = """Win32Craft - REDCON 1 1.3.0.0 (Hexage, Windows Phone 8.1 build) for ARM32 Windows        [{status}]
+REDCON_README = """UnFetterWrapper - REDCON 1 1.3.0.0 (Hexage, Windows Phone 8.1 build) for ARM32 Windows        [{status}]
 ===========================================================================================================
 
 This folder is COMPLETE and READY TO RUN. Nothing needs to be patched or installed on the device (no Python).
@@ -156,8 +155,7 @@ best feature level itself, so feature level 9_1 GPUs are supported without any t
    Windows RT 8.1: the Universal C Runtime and the missing API-set DLLs are included (ucrtbase.dll + api-ms-win-*.dll, ignored on Windows 10).
 2. FIRST: double-click  start_selftest.bat  .  It checks every host fake (ABI, values) before the game and shows "all checks passed" or "FAILURES".
    Then double-click  start.bat  (or  {exe}  directly).
-3. LOG: win32craft.log is written next to the exe (or in %TEMP% if the folder is read-only).  If anything goes wrong - nothing starts, black window,
-   crash, freeze, no input, no sound - close the game and send me win32craft.log (and win32craft.log.old if it exists) plus a short note of what you saw.
+3. Only diagnostic builds write UnFetterWrapper.log next to the exe or in %TEMP%.
    STARTUP ERRORS ("missing DLL", "procedure entry point ... could not be located"): run  loadcheck.exe  and send loadcheck.txt too.
 4. Options (start*.bat show the useful ones):
 {batches}
@@ -170,7 +168,7 @@ best feature level itself, so feature level 9_1 GPUs are supported without any t
 
 Files:
   {exe}       patched game executable (the stock Redcon.exe is not shipped)
-  win32craft.dll                    the ARM32 host (window, Direct3D device, fake WinRT/XAML services, input)
+  UnFetterWrapper.DLL               the ARM32 host (window, Direct3D device, fake WinRT/XAML services, input)
   msvcr120_app.dll msvcp120_app.dll vccorlib120_app.dll    the Visual C++ 2013 runtime of the game (genuine Microsoft files, one flag in the header changed)
   vcruntime140.dll                  runtime of the host
   ucrtbase.dll + api-ms-win-*.dll   app-local Universal CRT and API-set forwarders for WINDOWS RT 8.1
@@ -190,8 +188,8 @@ GAMES = {
              "data_subdir": "MinecraftPE\\0.10.4",
              "status": "verified on a Surface 2 (Windows 10 ARM32): menu, touch, keyboard, world, HUD work; NOT yet verified: Windows RT 8.1, audio, saving",
              "work": "apiset-shims-0104"},
-    "redcon": {"title": "REDCON 1 1.3.0.0", "folder": "REDCON_1.3.0.0_ARM32_Win32Craft", "exe_name": "Win32Craft.Redcon-arm32.exe", "stock_exe": "Redcon.exe",
-               "profile": "redcon", "game_env": "WIN32CRAFT_GAME_DIR_REDCON", "default_game": str(ROOT / "Redcon_1.3.0.0_ARM"), "default_out": "dist-redcon",
+    "redcon": {"title": "REDCON 1 1.3.0.0", "folder": "REDCON_1.3.0.0_ARM32_UnFetterWrapper", "exe_name": "UnFetterWrapper.Redcon-arm32.exe", "stock_exe": "Redcon.exe",
+               "profile": "redcon", "game_env": "UNFETTERWRAPPER_GAME_DIR_REDCON", "default_game": os.environ.get("WIN32CRAFT_GAME_DIR_REDCON", str(ROOT / "Redcon_1.3.0.0_ARM")), "default_out": "dist-redcon",
                "batches": REDCON_BATCHES, "readme": REDCON_README,
                "data_subdir": "Win32Craft\\Redcon",
                "status": "runs on a Surface 2 (Windows 10 ARM32, first device test 2026-10-22); NOT yet verified: Windows RT 8.1",
@@ -257,6 +255,9 @@ def main() -> None:
     parser.add_argument("--no-zip", action="store_true")
     args = parser.parse_args()
     G = GAMES[args.game]
+    redcon = args.game == "redcon"
+    brand = "UnFetterWrapper" if redcon else "Win32Craft"
+    host = "UnFetterWrapper.DLL" if redcon else "win32craft.dll"
     FOLDER, EXE_NAME, BATCHES, README = G["folder"], G["exe_name"], G["batches"], G["readme"]
     if args.game_dir is None:
         args.game_dir = Path(os.environ.get(G["game_env"], G["default_game"]))
@@ -284,15 +285,15 @@ def main() -> None:
 
     # 2. build
     if args.build:
-        need_ok(run(["cmd", "/c", str(ROOT / "build_arm32.bat")], cwd=ROOT), "build_arm32.bat")
+        need_ok(run(["cmd", "/c", str(ROOT / "build_arm32.bat")] + (["unfetter"] if redcon else []), cwd=ROOT), "build_arm32.bat")
         need_ok(run(["cmd", "/c", str(ROOT / "build_loadcheck_arm32.bat")], cwd=ROOT), "build_loadcheck_arm32.bat")
-    dll = dist / "win32craft.dll"
+    dll = dist / host
     loadcheck = dist / "loadcheck.exe"
-    for path, what in ((dll, "win32craft.dll (run build_arm32.bat or use --build)"), (loadcheck, "loadcheck.exe (run build_loadcheck_arm32.bat or use --build)")):
+    for path, what in ((dll, host + " (use --build)"), (loadcheck, "loadcheck.exe (run build_loadcheck_arm32.bat or use --build)")):
         if not path.is_file():
             die("%s not found: %s" % (what, path))
     if pe_machine(dll) != 0x1C4 or pe_machine(loadcheck) != 0x1C4:
-        die("win32craft.dll / loadcheck.exe are not ARMNT images")
+        die(host + " / loadcheck.exe are not ARMNT images")
     stale = [n for n in SOURCES_OF_DLL if (ROOT / n).is_file() and (ROOT / n).stat().st_mtime > dll.stat().st_mtime + 1.0]
     if stale:
         die("%s is OLDER than %s: rebuild first (build_arm32.bat, or use --build)" % (dll, ", ".join(stale)))
@@ -302,7 +303,7 @@ def main() -> None:
 
     # 3. patcher (it copies the game folder: the input is never modified)
     out_root.mkdir(parents=True, exist_ok=True)
-    marker = target / ".win32craft-package"
+    marker = target / ("." + brand.lower() + "-package")
     if target.exists():
         if marker.exists():
             shutil.rmtree(target)                       # only our own generated output folder
@@ -313,11 +314,11 @@ def main() -> None:
         command += ["--companion-appx", args.companion_appx]
     need_ok(run(command, cwd=ROOT), "the patcher (tools/arm32-patcher.py)")
     exe = target / EXE_NAME
-    for name in (EXE_NAME, "win32craft.dll", "msvcr120_app.dll", "msvcp120_app.dll", "vccorlib120_app.dll", "patch_report.json"):
+    for name in (EXE_NAME, host, "msvcr120_app.dll", "msvcp120_app.dll", "vccorlib120_app.dll", "patch_report.json"):
         if not (target / name).is_file():
             die("the patcher did not produce %s" % name)
-    if sha256(target / "win32craft.dll") != sha256(dll):
-        die("package win32craft.dll differs from %s" % dll)
+    if sha256(target / host) != sha256(dll):
+        die("package DLL differs from %s" % dll)
     if sha256(exe) == sha256(game / G["stock_exe"]):
         die("the patched exe is identical to the original")
     marker.write_text("generated by tools/make_0104_package.py\n", encoding="ascii")
@@ -396,7 +397,7 @@ def main() -> None:
             problems += 1
             continue
         missing = sorted(n for n in names if n not in present and n not in SYSTEM_DLLS and not n.startswith(("api-ms-win-", "ext-ms-win-")))
-        if missing or pe_path.name.lower() in ("win32craft.dll", EXE_NAME.lower()):
+        if missing or pe_path.name.lower() in (host.lower(), EXE_NAME.lower()):
             print("  %-34s %3d import DLLs%s" % (pe_path.name, len(names), ("   UNRESOLVED: " + ", ".join(missing)) if missing else ""))
         problems += len(missing)
     if problems:
@@ -407,13 +408,13 @@ def main() -> None:
     summary = "patch_report.json: profile %s" % report.get("profile", report.get("exe", {}).get("profile", "?")) if isinstance(report, dict) else "patch_report.json"
 
     # MANIFEST
-    lines = ["Win32Craft %s ARM32 package manifest" % G["title"], "", "Status: " + status, "Generated: " + time.strftime("%Y-%m-%d %H:%M:%S"), "",
+    lines = [brand + " %s ARM32 package manifest" % G["title"], "", "Status: " + status, "Generated: " + time.strftime("%Y-%m-%d %H:%M:%S"), "",
              "Inputs (read only):",
              "  %-26s  %s  %d bytes" % (G["stock_exe"], sha256(game / G["stock_exe"]), (game / G["stock_exe"]).stat().st_size),
-             "  win32craft.dll (built %s)   %s  %d bytes" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(dll.stat().st_mtime)), sha256(dll), dll.stat().st_size),
+             "  %s (built %s)   %s  %d bytes" % (host, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(dll.stat().st_mtime)), sha256(dll), dll.stat().st_size),
              "  redistributable dir         %s" % redist, "  " + summary, "",
              "Package files (SHA-256, size):"]
-    for path in sorted(p for p in target.rglob("*") if p.is_file() and p.name not in (".win32craft-package", "MANIFEST.txt")):
+    for path in sorted(p for p in target.rglob("*") if p.is_file() and p.name not in (marker.name, "MANIFEST.txt")):
         lines.append("  %s  %10d  %s" % (sha256(path), path.stat().st_size, path.relative_to(target).as_posix()))
     lines += ["", "Nothing in this package has been run on a device yet." if not stubs else "FOUNDATION-ONLY: the host units are stubs, the game does not start.", ""]
     (target / "MANIFEST.txt").write_text("\r\n".join(lines), encoding="ascii", errors="replace")
@@ -425,7 +426,7 @@ def main() -> None:
             zpath.unlink()
         with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
             for path in sorted(target.rglob("*")):
-                if path.is_file() and path.name != ".win32craft-package":
+                if path.is_file() and path.name != marker.name:
                     archive.write(path, Path(folder_name) / path.relative_to(target))
     total = sum(p.stat().st_size for p in target.rglob("*") if p.is_file())
     print("\nfolder: %s  (%.1f MB, %d files)" % (target, total / 1e6, sum(1 for p in target.rglob('*') if p.is_file())))

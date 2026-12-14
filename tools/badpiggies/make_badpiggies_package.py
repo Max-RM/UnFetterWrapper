@@ -3,7 +3,7 @@
 Direct3D feature level 9_1 via the l9shim D3D11 shim.
 
 Bad Piggies is a Windows 10 UWP appx (Unity 2018.4, IL2CPP) whose MinVersion 10.0.15035 is exactly the Surface 2's build, so it installs natively in
-Developer Mode (Add-AppxPackage -Register) - no Win32Craft host.  The only change needed to render is to put the l9shim between Unity and Direct3D and to
+Developer Mode (Add-AppxPackage -Register) without a desktop host.  The only change needed to render is to put the l9shim between Unity and Direct3D and to
 make the game self-contained in its runtime:
   1. redirect UnityPlayer.dll's d3d11.dll import to l9d3d11.dll (the shim; it forwards everything to the real d3d11.dll except D3D11CreateDevice, which it
      makes succeed on a 9_1 GPU, swaps the shaders for level-9 and sanitises the states/caps - see tools/badpiggies/l9shim.c);
@@ -12,7 +12,7 @@ make the game self-contained in its runtime:
      (the Universal CRT is in-box on Windows 10 15035).  Same technique as the Minecraft 1.2.8 ARM package.
   3. ship l9d3d11.dll + Data\\bp\\l9_replacements.bin (the 113 level-9 shader replacements, proven to create on the Surface 2 Tegra by tools/m0probe).
 
-Nothing in the game's own code or assets is changed.  Source: BadPiggiesRebooted_1.0.0.0_ARM.appx (read only).  Output: dist-badpiggies\\BadPiggiesRebooted_1.0.0.0_ARM_Win32Craft\\ (+ .zip).
+Nothing in the game's own code or assets is changed.  Source: BadPiggiesRebooted_1.0.0.0_ARM.appx (read only).  Output: dist-badpiggies\\BadPiggiesRebooted_1.0.0.0_ARM_UnFetterWrapper\\ (+ .zip).
 Run tools/badpiggies/build_l9shim_arm32.bat first (it produces dist-badpiggies/l9shim.dll)."""
 import hashlib, importlib.util, os, re, shutil, struct, sys, urllib.parse, zipfile
 from pathlib import Path
@@ -24,7 +24,7 @@ TABLE = ROOT / "games_recon" / "bad_piggies_shader_proto" / "auto" / "l9_replace
 REDIST = Path(os.environ.get("WIN32CRAFT_REDIST_VC143",
                              r"D:\Program Files\vs22buildtools\VC\Redist\MSVC\14.44.35112\onecore\arm\Microsoft.VC143.CRT"))
 OUT_ROOT = ROOT / "dist-badpiggies"
-FOLDER = "BadPiggiesRebooted_1.0.0.0_ARM_Win32Craft"
+FOLDER = "BadPiggiesRebooted_1.0.0.0_ARM_UnFetterWrapper"
 UNITYPLAYER_SHA = "e3530fd5d6cc0e431e5edb69623b7c18e1a57a8013914d958c5f02711cb03793"
 SHIM_NAME = "l9d3d11.dll"          # the shim's file name inside the package (UnityPlayer's d3d11 import is redirected to this)
 
@@ -39,7 +39,7 @@ VC_DLLS = ["vcruntime140.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll
            "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll", "vccorlib140.dll", "concrt140.dll"]
 SHIM_EXPORTS = {"d3d11createdevice", "createdirect3d11surfacefromdxgisurface", "createdirect3d11devicefromdxgidevice"}
 
-INSTALL_PS1 = """# Install Bad Piggies Rebooted (Win32Craft FL 9_1 build) on this device.  Needs Developer Mode (Settings > Update & security > For developers).
+INSTALL_PS1 = """# Install Bad Piggies Rebooted (UnFetterWrapper FL 9_1 build) on this device.  Needs Developer Mode (Settings > Update & security > For developers).
 Set-Location -LiteralPath $PSScriptRoot
 $here = (Get-Location).Path
 # The AppX deployment service cannot register an app from the ROOT of a drive (fails 0x80073CF9 / 0x80070020 "cannot access deployment target at C:").
@@ -69,7 +69,7 @@ Get-AppxPackage *BadPiggiesRebooted* | Remove-AppxPackage
 Write-Host 'Removed.'
 """
 BAT = "@echo off\r\npowershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0{0}.ps1\"\r\npause\r\n"
-README = """Win32Craft - Bad Piggies Rebooted for ARM32 Windows, GPU rendering at Direct3D feature level 9_1   [FIRST DEVICE TEST]
+README = """UnFetterWrapper - Bad Piggies Rebooted for ARM32 Windows, GPU rendering at Direct3D feature level 9_1   [FIRST DEVICE TEST]
 ==================================================================================================================
 
 Target: Surface 2 (Windows 10 ARM32, build 15035) - its Tegra 4 GPU is a feature-level 9_1 device.  Stock Bad Piggies needs feature level 10 and so
@@ -131,7 +131,7 @@ def main() -> int:
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True)
-    report = ["Win32Craft Bad Piggies Rebooted ARM32 package", "", "Source: %s" % APPX.name, ""]
+    report = ["UnFetterWrapper Bad Piggies Rebooted ARM32 package", "", "Source: %s" % APPX.name, ""]
 
     # 1. unpack the clean game from the appx.
     #    AppX/OPC part names are percent-encoded (RFC 3986): the one asset with a space,
@@ -245,7 +245,8 @@ def main() -> int:
 
     # 10. MANIFEST + report
     (target / "PATCH_REPORT.txt").write_text("\r\n".join(report) + "\r\n", encoding="ascii", errors="replace")
-    lines = ["Win32Craft Bad Piggies Rebooted ARM32 package - SHA-256 of every file", ""]
+    (target / ".UnFetterWrapper").write_bytes(b"Bad Piggies Rebooted\n")
+    lines = ["UnFetterWrapper Bad Piggies Rebooted ARM32 package - SHA-256 of every file", ""]
     for p in sorted(target.rglob("*")):
         if p.is_file():
             lines.append("  %s  %10d  %s" % (sha(p.read_bytes()), p.stat().st_size, p.relative_to(target).as_posix()))

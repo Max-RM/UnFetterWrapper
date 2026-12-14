@@ -1,4 +1,3 @@
-LIBRARY win32craft.dll
 EXPORTS
 ; ---- required: the patched ARM32 exe imports exactly these two ----
 Win32Bootstrap

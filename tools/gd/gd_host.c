@@ -1,21 +1,35 @@
-/* gd_host.c - Win32Craft Geometry Dash host, milestone M1 (HEADLESS probe).
+/* gd_host.c - UnFetterWrapper WP8 DrawingSurface host for Geometry Dash and Lep's World 3.
  *
- * Loads GeometryJumpComponent.dll and drives the decoded WP8 DrawingSurface contract (games_recon/
- * geometry_dash_gd-component.md F11): create the native Direct3DInterop, hand it the host's fake COM objects
- * (ICallback, 3 delegates, a runtime-host, a manipulation-host), create a feature-level-9_1 D3D11 device + a
- * portrait render target, then run PrepareResources + Draw a few times.  One Draw() runs a whole cocos2d frame
- * into the render target; after the first Draw the texture is read back and written to gd_frame.bmp.
- * Every method the component calls on a host object is logged (to trap anything the recon did not predict).
- *
- * This is a console .exe for the Surface 2 / Surface RT probe - it needs no window (M2 adds the window + present).
- * Freestanding ARM32 (clang thumbv7 /nodefaultlib); build with build_gd_host_arm32.bat.  NEVER run on the x64 PC.
+ * Drives the native Direct3DInterop and cocos2d/ANGLE into a portrait D3D11 render target,
+ * then rotates it into a landscape window. Profiles select activation, callback ABI, input,
+ * rotation and storage paths. D3D11 uses the device's supported feature level.
+ * Geometry Dash contracts: games_recon/geometry_dash_gd-component.md F11.
+ * Freestanding ARM32 (clang thumbv7 /nodefaultlib); build only on the x64 PC, test on ARM.
  */
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include "../../win32_host_arm32_marker.h"
 #include "gd_quad_shaders.h"   /* k_quad_vs / k_quad_ps (vs/ps_4_0_level_9_1 full-screen textured quad) */
+
+#if defined(WIN32CRAFT_LEPSWORLD3)
+#include "../lepsworld3/leps_profile.h"
+#else
+#define HOST_COMPONENT_DLL L"GeometryJumpComponent.dll"
+#define HOST_TITLE L"Geometry Dash (UnFetterWrapper)"
+#define HOST_SAVE_FOLDER L"GeometryDash"
+#define HOST_LOG_NAME L"gd_host.log"
+#define HOST_FRAME_NAME L"gd_frame.bmp"
+#define HOST_FRAME_LATE_NAME L"gd_frame_900.bmp"
+#define HOST_BACK_SLOT 12
+#define HOST_KEY_SLOT 13
+#define HOST_TEXT_SLOT 14
+#define HOST_BOUNDS_SLOT 19
+#define HOST_DELEGATE_SLOT 20
+#define HOST_ROTATE_CLOCKWISE 0
+#endif
 
 /* DXGI/D3D IIDs defined inline (freestanding + /nodefaultlib pulls no dxguid.lib) */
 static const GUID x_IID_IDXGIDevice    = {0x54ec77fa,0x1377,0x44e6,{0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c}};
@@ -43,7 +57,17 @@ typedef struct HSTRING__ *HSTRING;   /* opaque WinRT string handle (not pulled i
 static UINT32 wlen(const wchar_t *s) { UINT32 n = 0; while (s[n]) ++n; return n; }
 
 /* ------------------------------------------------------------------ logging ------------------------------------------------------------------ */
+static int enabled(const wchar_t *name) {
+    wchar_t value[2];
+    return GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1';
+}
+#ifdef NDEBUG
+#define g_play 1
+#define g_input_log 0
+#define lg(...) ((void)0)
+#else
 static HANDLE g_log = INVALID_HANDLE_VALUE;
+static int g_play, g_input_log;
 static char g_lbuf[1024];
 static CRITICAL_SECTION g_log_cs;   /* lg() now runs on pool threads too (ctx/fopen/CUTC hooks); serialize so the trace stays readable */
 static int g_log_cs_ready;          /* CRITICAL_SECTION is re-entrant per thread, so the crash handlers' lg() is still safe */
@@ -80,8 +104,15 @@ static void lg(const char *f, ...) {
     GD_VA_END(ap);
     b[n++] = '\r'; b[n++] = '\n'; b[n] = 0;   /* NUL for OutputDebugStringA (file/stdout use the explicit length n) */
     OutputDebugStringA(b);
+#if defined(WIN32CRAFT_LEPSWORLD3)
+    /* Console output can block the render thread for a full refresh on RT. */
+    if (!g_play || g_log == INVALID_HANDLE_VALUE)
+#endif
     { HANDLE o = GetStdHandle(STD_OUTPUT_HANDLE); if (o != INVALID_HANDLE_VALUE) WriteFile(o, b, (DWORD)n, &w, NULL); }
-    if (g_log != INVALID_HANDLE_VALUE) { WriteFile(g_log, b, (DWORD)n, &w, NULL); FlushFileBuffers(g_log); }   /* survive a hard crash in the first Draw */
+    if (g_log != INVALID_HANDLE_VALUE) {
+        WriteFile(g_log, b, (DWORD)n, &w, NULL);
+        if (!g_play) FlushFileBuffers(g_log);  /* force each line to disk only in the diagnostic host */
+    }
     if (locked) LeaveCriticalSection(&g_log_cs);
 }
 static void log_open(void) {
@@ -91,9 +122,10 @@ static void log_open(void) {
     if (!n || n >= MAX_PATH) { n = GetModuleFileNameW(NULL, dir, MAX_PATH); while (n && dir[n-1] != L'\\') --n; dir[n ? n-1 : 0] = 0; }
     for (s = dir; *s && i < MAX_PATH - 16; ++s) path[i++] = *s;
     if (i && path[i-1] != L'\\') path[i++] = L'\\';
-    for (s = L"gd_host.log"; *s; ++s) path[i++] = *s; path[i] = 0;
+    for (s = HOST_LOG_NAME; *s; ++s) path[i++] = *s; path[i] = 0;
     g_log = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }
+#endif
 
 /* ------------------------------------------------------------------ GUIDs ------------------------------------------------------------------ */
 static const GUID IID_IUnknown2        = {0x00000000,0x0000,0x0000,{0xC0,0,0,0,0,0,0,0x46}};
@@ -104,7 +136,11 @@ static const GUID IID_InteropPublic    = {0xD8485BA8,0x71AD,0x35C3,{0x83,0xDF,0x
 static const GUID IID_ManipHandler     = {0x171B7EF7,0xA96F,0x4E37,{0xB9,0x36,0x7A,0x0B,0x10,0xF3,0x51,0x63}};
 static const GUID IID_BgContentNative  = {0x262C1892,0x975A,0x45AA,{0x8F,0xE7,0xF2,0x5C,0x2C,0x40,0x88,0xE3}};
 static const GUID IID_BroswerStatics   = {0x6AF73B9D,0x6C05,0x39B0,{0x90,0xFC,0x1C,0xA5,0x23,0x82,0x60,0xB1}};
+#if defined(WIN32CRAFT_LEPSWORLD3)
+static const GUID IID_ICallback        = {0x02c21ae4,0x542c,0x301a,{0x9d,0xc4,0x96,0xa7,0x41,0xf4,0x5b,0x9a}};
+#else
 static const GUID IID_ICallback        = {0x009BC214,0x16B9,0x37D2,{0x8A,0x4F,0xDD,0x76,0x28,0xD0,0xB7,0xCB}};
+#endif
 static const GUID IID_EventDelegate    = {0x0ED04E82,0xBBC6,0x36F7,{0xA2,0xF7,0x48,0xD8,0x3F,0x08,0x72,0xCA}};
 static const GUID IID_MsgBoxDelegate   = {0x4DBE8C04,0xCE90,0x3B9D,{0x93,0xF1,0x43,0x7B,0x2A,0x8E,0xCC,0x77}};
 static const GUID IID_EditBoxDelegate  = {0x3C7D6A8A,0x738B,0x3608,{0xB1,0x6B,0xE5,0x3A,0x47,0x70,0x8F,0xBA}};
@@ -145,6 +181,9 @@ static HRESULT STDMETHODCALLTYPE cb_QI(void *t, const GUID *iid, void **o) {
     if (guid_eq(iid, &IID_IUnknown2) || guid_eq(iid, &IID_IInspectable2) || guid_eq(iid, &IID_IAgileObject2) || guid_eq(iid, &IID_ICallback)) { *o = t; return S_OK; }
     *o = NULL; return E_NOINTERFACE;
 }
+#if defined(WIN32CRAFT_LEPSWORLD3)
+#include "../lepsworld3/leps_callbacks.inl"
+#else
 static HRESULT STDMETHODCALLTYPE cb_getUniqueUserID(void *t, HSTRING *out) {
     (void)t; lg("  ICallback.getUniqueUserID");
     if (out) pWindowsCreateString(L"0000000000000000000000000000000000000000", 40, out);
@@ -158,6 +197,7 @@ static HRESULT STDMETHODCALLTYPE cb_isLowMemoryDevice(void *t, unsigned char *ou
 static HRESULT STDMETHODCALLTYPE cb_rateApp(void *t) { (void)t; lg("  ICallback.rateApp (ignored)"); return S_OK; }
 static const void *cb_vt[] = { (void*)cb_QI,(void*)o_AddRef,(void*)o_Release,(void*)insp_GetIids,(void*)insp_GetRuntimeClassName,(void*)insp_GetTrustLevel,
     (void*)cb_getUniqueUserID,(void*)cb_isNetworkAvailable,(void*)cb_openEmail,(void*)cb_isLowMemoryDevice,(void*)cb_rateApp };
+#endif
 static Obj g_callback = { cb_vt };
 
 /* ---- the three Cocos2d* delegates (IUnknown + Invoke = slot 3) ---- */
@@ -331,7 +371,7 @@ static char g_last_asset[300];                    /* last file opened, for the d
 static void *hook_fopen(const char *path, const char *mode) {
     long n = g_fopen_count++;
     if (path) { int i = 0; while (path[i] && i < (int)sizeof g_last_asset - 1) { g_last_asset[i] = path[i]; ++i; } g_last_asset[i] = 0; }
-    if (n < 3000 && path) lg("  [fopen #%ld] %s (mode %s)", n, path, mode ? mode : "?");
+    if (!g_play && n < 3000 && path) lg("  [fopen #%ld] %s (mode %s)", n, path, mode ? mode : "?");
     return g_real_fopen ? g_real_fopen(path, mode) : NULL;
 }
 
@@ -475,6 +515,7 @@ static int iat_patch(HMODULE mod, const char *fn, void *newfn) {
 
 /* patch one code byte at module+rva (verifies the expected current byte first), for the ANGLE feature-level clamp.
  * This edits the loaded image in memory only -- it never touches the shipped DLL on disk. */
+#if !defined(WIN32CRAFT_LEPSWORLD3)
 static int code_patch(HMODULE mod, DWORD rva, unsigned char expect, unsigned char val) {
     unsigned char *p = (unsigned char *)mod + rva; DWORD old;
     if (!mod) return 0;
@@ -484,7 +525,9 @@ static int code_patch(HMODULE mod, DWORD rva, unsigned char expect, unsigned cha
     FlushInstructionCache(GetCurrentProcess(), p, 1);
     return 1;
 }
+#endif
 
+#ifndef NDEBUG
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
     void *addr = ep->ExceptionRecord->ExceptionAddress;
     HMODULE m = NULL; char path[MAX_PATH]; const char *bn = "?"; unsigned off = 0;
@@ -512,12 +555,26 @@ static LONG WINAPI gd_veh(EXCEPTION_POINTERS *ep) {
             off = (unsigned)((unsigned char *)addr - (unsigned char *)m);
         }
         lg("!!! VEH fault code=0x%x addr=%p in %s+0x%x", (unsigned)code, addr, bn, off);
+        if (ep->ExceptionRecord->NumberParameters >= 2)
+            lg("  access=%u address=%p", (unsigned)ep->ExceptionRecord->ExceptionInformation[0],
+               (void *)ep->ExceptionRecord->ExceptionInformation[1]);
+#if defined(_M_ARM) || defined(__arm__)
+        {
+            CONTEXT *c = ep->ContextRecord;
+            lg("  r0=%p r1=%p r2=%p r3=%p r4=%p r5=%p", (void *)c->R0, (void *)c->R1,
+               (void *)c->R2, (void *)c->R3, (void *)c->R4, (void *)c->R5);
+            lg("  r6=%p r7=%p r8=%p r9=%p r10=%p r11=%p r12=%p", (void *)c->R6,
+               (void *)c->R7, (void *)c->R8, (void *)c->R9, (void *)c->R10, (void *)c->R11, (void *)c->R12);
+            lg("  sp=%p lr=%p pc=%p", (void *)c->Sp, (void *)c->Lr, (void *)c->Pc);
+        }
+#endif
         if (g_log != INVALID_HANDLE_VALUE) FlushFileBuffers(g_log);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
 /* ------------------------------------------------------------------ M2 window + rotated present, M3 input ------------------------------------------------------------------ */
+#endif
 #define RTW 480     /* portrait render target the game draws into (gd-component F9); the window is landscape RTHxRTW */
 #define RTH 800
 static int g_win_w = RTH, g_win_h = RTW;    /* landscape window client size (800x480) */
@@ -557,9 +614,9 @@ static volatile long g_ring_i;
 static int g_ring_ready;
 static void ptr_ring_init(void) { int i; for (i=0;i<PTR_RING;++i){ g_pp_ring[i].vtbl=pp_vt; g_pa_ring[i].vtbl=pa_vt; g_pa_ring[i].pt=&g_pp_ring[i]; } g_ring_ready=1; }
 
-/* kind: 0 pressed, 1 moved, 2 released.  (mx,my) = window client pixels.  Maps to the portrait RT pixel under the cursor
- * (present is a 90-deg CCW rotation, so window(u,v) shows RT uv (v,1-u); RT pixel = (v*RTW, (1-u)*RTH)). */
+/* kind: 0 pressed, 1 moved, 2 released. Window pixels map to the portrait RT using the profile's present rotation. */
 static volatile long g_ptr_count;
+static int g_trace_present;
 static void send_pointer(int kind, int mx, int my, unsigned id) {
     void *h = kind==0 ? g_ptr_pressed : kind==1 ? g_ptr_moved : g_ptr_released;
     long i, n;
@@ -567,35 +624,136 @@ static void send_pointer(int kind, int mx, int my, unsigned id) {
     if (!h || !g_ring_ready) return;
     n = g_ptr_count++;
     i = (g_ring_i++) & (PTR_RING - 1);
-    /* matches the present rotation (window(u,v) -> RT uv (1-v, u)); RT pixel = ((1-v)*RTW, u*RTH) */
+    /* Input must sample the same portrait coordinates as the present quad. */
+#if HOST_ROTATE_CLOCKWISE
+    g_pp_ring[i].x = ((float)my / (float)g_win_h) * (float)RTW;
+    g_pp_ring[i].y = (1.0f - (float)mx / (float)g_win_w) * (float)RTH;
+#else
     g_pp_ring[i].x = (1.0f - (float)my / (float)g_win_h) * (float)RTW;
     g_pp_ring[i].y = ((float)mx / (float)g_win_w) * (float)RTH;
+#endif
     g_pp_ring[i].id = id;
-    if (n < 8) lg("  pointer kind=%d win=(%d,%d) rt=(%d,%d) handler=%p invoking...", kind, mx, my, (int)g_pp_ring[i].x, (int)g_pp_ring[i].y, h);
+    if (g_input_log && kind != 1) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        lg("  input id=%u kind=%d win=(%d,%d) rt=(%d,%d) qpc=%u:%u", id, kind, mx, my,
+           (int)g_pp_ring[i].x, (int)g_pp_ring[i].y, (unsigned)now.HighPart, (unsigned)now.LowPart);
+        g_trace_present = 1;
+    } else if (n < 8) lg("  pointer id=%u kind=%d win=(%d,%d) rt=(%d,%d) handler=%p invoking...", id, kind, mx, my, (int)g_pp_ring[i].x, (int)g_pp_ring[i].y, h);
     hr = VCALL(h, 3, HRESULT(STDMETHODCALLTYPE*)(void*,void*,void*))(h, &g_manip_host, &g_pa_ring[i]);   /* TypedEventHandler::Invoke(sender, args) */
-    if (n < 8) lg("  pointer invoke returned hr=0x%x", (unsigned)hr);
+    if (n < 8 || FAILED(hr)) lg("  pointer invoke returned hr=0x%x", (unsigned)hr);
 }
 
-/* Touch latency: a touch tablet (Surface 2) by default feeds this window MOUSE messages synthesized from touch, but only
- * AFTER gesture recognition (press-and-hold detection adds ~300-500 ms before the click is promoted) -- that is the "jump
- * delay" in GD.  We instead take raw WM_TOUCH (delivered immediately), disable press-and-hold, and ignore the late
- * promoted mouse clicks that follow a real touch.  The mouse handlers stay as a fallback for a mouse/trackpad. */
-static volatile DWORD g_last_touch;   /* GetTickCount of the last real WM_TOUCH; promoted mouse within the window is a dup */
+#if defined(WIN32CRAFT_LEPSWORLD3)
+#include "../lepsworld3/leps_input.inl"
+#endif
+
+/* Wine X11 delivers XI2 as WM_POINTER. Some older tablets only provide WM_TOUCH.
+ * Game IDs are compact and disjoint from the mouse (1) and keyboard (0x10000+). */
+typedef struct { unsigned id; int active, x, y; } Contact;
+static Contact g_contacts[20], g_mouse;
+static UINT g_touch_api;
+/* DXGI stretches the fixed swap chain when Windows resizes the client.
+ * Keyboard controls already use swap-chain pixels. */
+static int g_client_w, g_client_h;
+
+static void contact_event(Contact *c, unsigned game_id, int kind, int x, int y) {
+    if (kind == 0) {
+        if (c->active) return;
+        c->active = 1;
+    } else if (!c->active || (kind == 1 && x == c->x && y == c->y)) return;
+    if (kind == 2) c->active = 0;
+    c->x = x; c->y = y;
+    if (g_client_w && g_client_h) {
+        x = MulDiv(x, g_win_w, g_client_w);
+        y = MulDiv(y, g_win_h, g_client_h);
+    }
+    send_pointer(kind, x, y, game_id);
+}
+
+#if !defined(WIN32CRAFT_LEPSWORLD3)
+/* Both jump keys hold one contact. Key repeat and releasing just one of the
+ * two keys must not interrupt a jump, or release a real finger or mouse. */
+static void gd_jump_key(WPARAM key, int down) {
+    static Contact jump;
+    static unsigned held;
+    unsigned bit = key == VK_UP ? 1u : 2u;
+    if (key == VK_ESCAPE) held = 0;
+    else if (down) held |= bit;
+    else held &= ~bit;
+    contact_event(&jump, 0x10000u, held ? 0 : 2,
+                  (g_client_w ? g_client_w : g_win_w) / 2,
+                  (g_client_h ? g_client_h : g_win_h) / 2);
+}
+#endif
+
+static void touch_event(HWND h, unsigned id, int kind, int x, int y) {
+    Contact *c = NULL;
+    unsigned i;
+    POINT pt = { x, y };
+    for (i = 0; i < ARRAYSIZE(g_contacts); ++i) {
+        Contact *it = g_contacts + i;
+        if (it->active && it->id == id) { c = it; break; }
+        if (!it->active && kind == 0 && !c) c = it;
+    }
+    if (!c) return;
+    c->id = id;
+    if (kind == 3) { kind = 2; pt.x = c->x; pt.y = c->y; }  /* lost capture */
+    else ScreenToClient(h, &pt);
+    contact_event(c, 2 + (unsigned)(c - g_contacts), kind, pt.x, pt.y);
+}
+
+static void release_contacts(HWND h) {
+    unsigned i;
+    for (i = 0; i < ARRAYSIZE(g_contacts); ++i) {
+        Contact *c = g_contacts + i;
+        if (c->active) contact_event(c, i + 2, 2, c->x, c->y);
+    }
+    contact_event(&g_mouse, 1, 2, g_mouse.x, g_mouse.y);
+    if (GetCapture() == h) ReleaseCapture();
+#if defined(WIN32CRAFT_LEPSWORLD3)
+    leps_release_keys();
+#else
+    gd_jump_key(VK_ESCAPE, 0);
+#endif
+}
 
 static LRESULT CALLBACK gd_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     int mx = (int)(short)(l & 0xffff), my = (int)(short)((l >> 16) & 0xffff);
     switch (m) {
-    case WM_CLOSE: case WM_DESTROY: g_quit = 1; PostQuitMessage(0); return 0;
-    case 0x0240: {   /* WM_TOUCH: raw touch, no promotion/press-and-hold delay */
-        UINT n = (UINT)(w & 0xffff), i; TOUCHINPUT ti[10];
-        if (n > 10) n = 10;
+    case WM_SIZE:
+        if (LOWORD(l) && HIWORD(l)) {
+            g_client_w = LOWORD(l); g_client_h = HIWORD(l);
+            lg("  client size %dx%d", g_client_w, g_client_h);
+        }
+        break;
+    case WM_CLOSE: case WM_DESTROY: release_contacts(h); g_quit = 1; PostQuitMessage(0); return 0;
+    case WM_KILLFOCUS: case WM_CANCELMODE: release_contacts(h); break;
+    case WM_CAPTURECHANGED:
+        if ((HWND)l != h) contact_event(&g_mouse, 1, 2, g_mouse.x, g_mouse.y);
+        break;
+    case WM_POINTERCAPTURECHANGED:
+        if (g_touch_api == WM_POINTERDOWN && (HWND)l != h) touch_event(h, LOWORD(w), 3, 0, 0);
+        break;
+    case WM_POINTERDOWN: case WM_POINTERUPDATE: case WM_POINTERUP: {
+        POINTER_INPUT_TYPE type;
+        UINT id = LOWORD(w);
+        if (g_touch_api == WM_TOUCH || !GetPointerType(id, &type) || type != PT_TOUCH) break;
+        if (!g_touch_api) { g_touch_api = WM_POINTERDOWN; lg("  input via WM_POINTER, first id=%u", id); }
+        touch_event(h, id, m == WM_POINTERUP || IS_POINTER_CANCELED_WPARAM(w) ? 2 : m == WM_POINTERDOWN ? 0 : 1, mx, my);
+        return 0;
+    }
+    case WM_TOUCH: {
+        UINT n = LOWORD(w), i; TOUCHINPUT ti[ARRAYSIZE(g_contacts)];
+        if (g_touch_api == WM_POINTERDOWN) { CloseTouchInputHandle((HTOUCHINPUT)l); return 0; }
+        if (n > ARRAYSIZE(ti)) n = ARRAYSIZE(ti);
         if (GetTouchInputInfo((HTOUCHINPUT)l, n, ti, (int)sizeof(TOUCHINPUT))) {
-            g_last_touch = GetTickCount();
+            if (!g_touch_api) { g_touch_api = WM_TOUCH; lg("  input via WM_TOUCH"); }
             for (i = 0; i < n; ++i) {
-                POINT p; p.x = ti[i].x / 100; p.y = ti[i].y / 100; ScreenToClient(h, &p);
-                if      (ti[i].dwFlags & 0x0002) send_pointer(0, p.x, p.y, ti[i].dwID + 2);   /* TOUCHEVENTF_DOWN */
-                else if (ti[i].dwFlags & 0x0004) send_pointer(2, p.x, p.y, ti[i].dwID + 2);   /* TOUCHEVENTF_UP   */
-                else if (ti[i].dwFlags & 0x0001) send_pointer(1, p.x, p.y, ti[i].dwID + 2);   /* TOUCHEVENTF_MOVE */
+                DWORD flags = ti[i].dwFlags;
+                if (flags & TOUCHEVENTF_PALM) continue;
+                touch_event(h, ti[i].dwID, flags & TOUCHEVENTF_DOWN ? 0 : flags & TOUCHEVENTF_UP ? 2 : 1,
+                            ti[i].x / 100, ti[i].y / 100);
             }
             CloseTouchInputHandle((HTOUCHINPUT)l);
             return 0;
@@ -604,21 +762,47 @@ static LRESULT CALLBACK gd_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case 0x02CC:   /* WM_TABLETQUERYSYSTEMGESTURESTATUS: disable press-and-hold (the touch-down delay) + flicks */
         return 0x00000001 /*TABLET_DISABLE_PRESSANDHOLD*/ | 0x00010000 /*TABLET_DISABLE_FLICKS*/;
-    case WM_LBUTTONDOWN: if (GetTickCount() - g_last_touch < 1000) return 0; SetCapture(h); send_pointer(0, mx, my, 1); return 0;
-    case WM_MOUSEMOVE:   if (GetTickCount() - g_last_touch < 1000) return 0; if (w & MK_LBUTTON) send_pointer(1, mx, my, 1); return 0;
-    case WM_LBUTTONUP:   if (GetTickCount() - g_last_touch < 1000) return 0; ReleaseCapture(); send_pointer(2, mx, my, 1); return 0;
+    case WM_LBUTTONDOWN: case WM_MOUSEMOVE: case WM_LBUTTONUP: {
+        DWORD extra = (DWORD)GetMessageExtraInfo();
+        /* Windows sets the touch bit. Wine 11 also uses the bare pen signature
+         * for primary touch. Never impose a time lockout on an actual mouse. */
+        if (g_touch_api && ((extra & 0xffffff80u) == 0xff515780u || extra == 0xff515700u)) return 0;
+        if (m == WM_LBUTTONDOWN) SetCapture(h);
+        contact_event(&g_mouse, 1, m == WM_LBUTTONDOWN ? 0 : m == WM_LBUTTONUP ? 2 : 1, mx, my);
+        if (m == WM_LBUTTONUP && GetCapture() == h) ReleaseCapture();
+        return 0;
+    }
     case WM_KEYDOWN:
+#if defined(WIN32CRAFT_LEPSWORLD3)
+        if (leps_key_pointer(leps_physical_key(w, l), 1)) return 0;
+        if (w == VK_ESCAPE) leps_release_keys();
+#else
+        if (g_play && (w == VK_SPACE || w == VK_UP)) { gd_jump_key(w, 1); return 0; }
+        if (w == VK_ESCAPE) gd_jump_key(w, 0);
+#endif
         if (g_interop) {
-            if (w == VK_ESCAPE)      VCALL(g_interop, 12, HRESULT(STDMETHODCALLTYPE*)(void*))(g_interop);           /* OnBackKeyPress */
-            else if (w == VK_RETURN) VCALL(g_interop, 13, HRESULT(STDMETHODCALLTYPE*)(void*,int))(g_interop, 3);    /* Enter */
-            else if (w == VK_BACK)   VCALL(g_interop, 13, HRESULT(STDMETHODCALLTYPE*)(void*,int))(g_interop, 2);    /* Back */
+            if (w == VK_ESCAPE)      VCALL(g_interop, HOST_BACK_SLOT, HRESULT(STDMETHODCALLTYPE*)(void*))(g_interop);
+            else if (w == VK_RETURN) VCALL(g_interop, HOST_KEY_SLOT, HRESULT(STDMETHODCALLTYPE*)(void*,int))(g_interop, 3);
+            else if (w == VK_BACK)   VCALL(g_interop, HOST_KEY_SLOT, HRESULT(STDMETHODCALLTYPE*)(void*,int))(g_interop, 2);
         }
         return 0;
+    case WM_KEYUP:
+#if defined(WIN32CRAFT_LEPSWORLD3)
+        if (leps_key_pointer(leps_physical_key(w, l), 0)) return 0;
+#else
+        if (g_play && (w == VK_SPACE || w == VK_UP)) { gd_jump_key(w, 0); return 0; }
+#endif
+        break;
     case WM_CHAR:
+#if defined(WIN32CRAFT_LEPSWORLD3)
+        if (leps_control_char(w, l)) return 0;
+#else
+        if (g_play && w == L' ') return 0;
+#endif
         if (g_interop && w >= 32 && w < 0xd800) {
             HSTRING s = NULL; wchar_t c[2] = { (wchar_t)w, 0 };
             if (pWindowsCreateString && SUCCEEDED(pWindowsCreateString(c, 1, &s))) {
-                VCALL(g_interop, 14, HRESULT(STDMETHODCALLTYPE*)(void*,int,HSTRING))(g_interop, 0 /*Text*/, s);     /* OnCocos2dKeyEvent(Text,str) */
+                VCALL(g_interop, HOST_TEXT_SLOT, HRESULT(STDMETHODCALLTYPE*)(void*,int,HSTRING))(g_interop, 0 /*Text*/, s);
                 if (s) pWindowsDeleteString(s);
             }
         }
@@ -629,28 +813,37 @@ static LRESULT CALLBACK gd_wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 static HWND make_window(void) {
     WNDCLASSW wc; RECT r; HWND hw;
+    DWORD style = WS_OVERLAPPEDWINDOW;
+    int pos = CW_USEDEFAULT;
     { int i; unsigned char *z=(unsigned char*)&wc; for (i=0;i<(int)sizeof wc;++i) z[i]=0; }
     wc.lpfnWndProc = gd_wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"gd_host_window";
     wc.hCursor = LoadCursorW(NULL, (const wchar_t *)0x7f00 /*IDC_ARROW*/);
     RegisterClassW(&wc);
+    if (enabled(L"UNFETTERWRAPPER_FULLSCREEN") || enabled(L"WIN32CRAFT_FULLSCREEN")) {
+        style = WS_POPUP; pos = 0;
+        g_win_w = GetSystemMetrics(SM_CXSCREEN); g_win_h = GetSystemMetrics(SM_CYSCREEN);
+    }
     r.left = 0; r.top = 0; r.right = g_win_w; r.bottom = g_win_h;
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    hw = CreateWindowExW(0, L"gd_host_window", L"Geometry Dash (Win32Craft)", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                         0x80000000 /*CW_USEDEFAULT*/, 0x80000000, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
-    if (hw) RegisterTouchWindow(hw, 0);   /* get raw WM_TOUCH instead of delayed promoted-mouse (touch jump latency) */
+    AdjustWindowRect(&r, style, FALSE);
+    hw = CreateWindowExW(0, L"gd_host_window", unfetter_window_title(HOST_TITLE), style | WS_VISIBLE,
+                         pos, pos, r.right - r.left, r.bottom - r.top, NULL, NULL, wc.hInstance, NULL);
+    if (hw) RegisterTouchWindow(hw, 0);
     return hw;
 }
 
-/* --- the present pass: a landscape swap chain + a quad that samples the portrait RT rotated 90 deg CCW --- */
+/* --- the present pass: a landscape swap chain + a quad rotated according to the profile --- */
 static IDXGISwapChain1        *g_sc;
 static ID3D11RenderTargetView *g_bbrtv;
 static ID3D11ShaderResourceView *g_rtsrv;
 static struct { ID3D11VertexShader *vs; ID3D11PixelShader *ps; ID3D11InputLayout *il; ID3D11Buffer *vb, *cb; ID3D11SamplerState *ss; ID3D11RasterizerState *rs; } g_q;
 
 static int present_init(HWND hwnd, ID3D11Texture2D *portrait_rt) {
-    /* triangle-strip (TL,BL,TR,BR); UVs rotate the portrait RT upright for the landscape window.  (The device run showed
-     * the earlier mapping was 180 deg off, so these are the flipped UVs: window(u,v) samples RT uv (1-v, u).) */
+    /* Triangle strip TL,BL,TR,BR. Lep's samples RT uv (v,1-u); GD samples (1-v,u). */
+#if HOST_ROTATE_CLOCKWISE
+    static const float verts[16] = { -1.f, 1.f, 0.f,1.f,   -1.f,-1.f, 1.f,1.f,   1.f,1.f, 0.f,0.f,   1.f,-1.f, 1.f,0.f };
+#else
     static const float verts[16] = { -1.f, 1.f, 1.f,0.f,   -1.f,-1.f, 0.f,0.f,   1.f,1.f, 1.f,1.f,   1.f,-1.f, 0.f,1.f };
+#endif
     static const float cbdata[8] = { 1.f,1.f,0.f,0.f,  1.f,1.f,1.f,1.f };   /* xform={scale 1, offset 0}, color=white */
     D3D11_INPUT_ELEMENT_DESC el[2]; D3D11_BUFFER_DESC bd; D3D11_SUBRESOURCE_DATA sd; D3D11_SAMPLER_DESC sm; D3D11_RASTERIZER_DESC rs;
     DXGI_SWAP_CHAIN_DESC1 scd; IDXGIDevice *dd=NULL; IDXGIAdapter *ad=NULL; IDXGIFactory2 *fa=NULL; ID3D11Texture2D *bb=NULL; HRESULT hr;
@@ -760,10 +953,41 @@ static void present_frame(void) {
     g_last_present_hr = IDXGISwapChain1_Present(g_sc, 1, 0);
 }
 
+/* The phone's X server composites on the display clock. With Mesa's extra
+ * vblank wait disabled, pace Draw and dispatch input while waiting.
+ * Keep an absolute deadline so rounding the Windows timeout cannot drift. */
+static void pump_frame(DWORD interval, float ms_per_tick) {
+    static LONGLONG next;
+    LARGE_INTEGER now;
+    MSG msg;
+    for (;;) {
+        DWORD timeout;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg); DispatchMessageW(&msg);
+            if (msg.message == WM_QUIT) g_quit = 1;
+            if (g_quit || g_want_quit) return;
+        }
+        if (!interval) return;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= next) break;
+        timeout = 1 + (DWORD)((float)(DWORD)(next - now.QuadPart) * ms_per_tick);
+        MsgWaitForMultipleObjectsEx(0, NULL, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    if (now.QuadPart - next >= interval) next = now.QuadPart;
+    next += interval;
+}
+
+#if defined(WIN32CRAFT_LEPSWORLD3)
+#include "../lepsworld3/leps_clock.inl"
+#endif
 /* ------------------------------------------------------------------ main ------------------------------------------------------------------ */
 typedef struct { float Width, Height; } WF_Size;   /* Windows.Foundation.Size / DrawingSurfaceSizeF (HFA: passed in s0,s1) */
 
+#ifdef UNFETTER_DLL
+__declspec(dllexport) void UnFetterRun(void) {
+#else
 void mainCRTStartup(void) {
+#endif
     HMODULE hCombase, hD3D11, hComp;
     D3D11CreateDevice_t pD3D11CreateDevice;
     DllGetActivationFactory_t pDllGetActivationFactory;
@@ -775,11 +999,20 @@ void mainCRTStartup(void) {
     void *statics = NULL, *interopUnk = NULL, *interop = NULL, *provider = NULL, *native = NULL, *handler = NULL;
     WF_Size wb, desired; LARGE_INTEGER pt; int frame;
 
+#ifndef NDEBUG
+    g_play = enabled(L"UNFETTERWRAPPER_PLAY") || enabled(L"WIN32CRAFT_PLAY");
+    g_input_log = enabled(L"UNFETTERWRAPPER_INPUT_LOG") || enabled(L"WIN32CRAFT_INPUT_LOG");
     log_open();
     SetUnhandledExceptionFilter(crash_filter);
     AddVectoredExceptionHandler(1, gd_veh);
-    lg("==== gd_host M1 (headless) build %s %s ====", __DATE__, __TIME__);
+    lg("==== %S build %s %s ====", HOST_TITLE, __DATE__, __TIME__);
+    if (g_input_log) {
+        LARGE_INTEGER freq;
+        QueryPerformanceFrequency(&freq);
+        lg("  input trace QPC frequency=%u", (unsigned)freq.LowPart);
+    }
 
+#endif
     hCombase = LoadLibraryW(L"combase.dll");
     hD3D11   = LoadLibraryW(L"d3d11.dll");
     pRoInitialize             = (RoInitialize_t)             GetProcAddress(hCombase, "RoInitialize");
@@ -801,6 +1034,17 @@ void mainCRTStartup(void) {
                                 levels, (UINT)(sizeof levels / sizeof levels[0]), D3D11_SDK_VERSION, &device, &fl, &ctx); }
     if (FAILED(hr)) { lg("FATAL: D3D11CreateDevice hr=0x%x", (unsigned)hr); ExitProcess(3); }
     lg("D3D11 device created, feature level 0x%x", (unsigned)fl);
+    {
+        IDXGIDevice *dxgi = NULL; IDXGIAdapter *adapter = NULL; DXGI_ADAPTER_DESC desc;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(device, &x_IID_IDXGIDevice, (void **)&dxgi))) {
+            if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgi, &adapter))) {
+                if (SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &desc)))
+                    lg("D3D11 adapter: %S (vendor=0x%x device=0x%x)", desc.Description, desc.VendorId, desc.DeviceId);
+                IDXGIAdapter_Release(adapter);
+            }
+            IDXGIDevice_Release(dxgi);
+        }
+    }
     g_dev = device; g_ctx = ctx; ptr_ring_init();
 
     /* portrait render target the game draws into (gd-component F9), BGRA8 RENDER_TARGET|SHADER_RESOURCE */
@@ -815,11 +1059,11 @@ void mainCRTStartup(void) {
     lg("render target %dx%d (portrait) + RTV created", RTW, RTH);
 
     /* load the native component and its activation factory entry point */
-    hComp = LoadLibraryW(L"GeometryJumpComponent.dll");
-    if (!hComp) { lg("FATAL: LoadLibrary(GeometryJumpComponent.dll) err=%u", (unsigned)GetLastError()); ExitProcess(5); }
+    hComp = LoadLibraryW(HOST_COMPONENT_DLL);
+    if (!hComp) { lg("FATAL: LoadLibrary(%S) err=%u", HOST_COMPONENT_DLL, (unsigned)GetLastError()); ExitProcess(5); }
     pDllGetActivationFactory = (DllGetActivationFactory_t)GetProcAddress(hComp, "DllGetActivationFactory");
     if (!pDllGetActivationFactory) { lg("FATAL: no DllGetActivationFactory export"); ExitProcess(5); }
-    lg("GeometryJumpComponent.dll loaded; DllGetActivationFactory at %p", (void *)pDllGetActivationFactory);
+    lg("%S loaded; DllGetActivationFactory at %p", HOST_COMPONENT_DLL, (void *)pDllGetActivationFactory);
 
     /* asset + save paths for the Package / ApplicationData fakes (getAppPath appends "\Assets\Resources\", gd-platform F4) */
     {
@@ -830,7 +1074,7 @@ void mainCRTStartup(void) {
         n = GetEnvironmentVariableW(L"LOCALAPPDATA", g_local_path, MAX_PATH);
         if (n && n < MAX_PATH - 16) {
             d = g_local_path + n; if (n && g_local_path[n - 1] != L'\\') *d++ = L'\\';
-            for (s = L"GeometryDash"; *s; ++s) *d++ = *s; *d = 0;
+            for (s = HOST_SAVE_FOLDER; *s; ++s) *d++ = *s; *d = 0;
             CreateDirectoryW(g_local_path, NULL);
         } else { lstrcpyW(g_local_path, g_install_path); }
         lg("asset path (InstalledLocation) = %S", g_install_path);
@@ -839,10 +1083,11 @@ void mainCRTStartup(void) {
 
     /* intercept Package/ApplicationData and log every other WinRT class (patch the game DLLs' RoGetActivationFactory IAT) */
     {
-        static const wchar_t *const mods[] = { L"GeometryJumpComponent.dll", L"vccorlib110.dll", L"libcocos2d.dll", L"libEGL_phone.dll", L"libGLESv2_phone.dll", L"fmodex_80_arm.dll" };
+        static const wchar_t *const mods[] = { HOST_COMPONENT_DLL, L"vccorlib110.dll", L"libcocos2d.dll", L"libEGL_phone.dll", L"libGLESv2_phone.dll", L"fmodex_80_arm.dll", L"CocosDenshion.dll" };
         int k, p = 0;
         for (k = 0; k < (int)(sizeof mods / sizeof mods[0]); ++k) p += iat_patch(GetModuleHandleW(mods[k]), "RoGetActivationFactory", (void *)hook_RoGAF);
         lg("patched RoGetActivationFactory in %d IAT slot(s) across the game DLLs", p);
+#ifndef NDEBUG
         /* capture the game's OutputDebugString (cocos2d CCLog) to see why it is stuck in the loading scene */
         g_real_ODSW = (ODSW_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "OutputDebugStringW");
         g_real_ODSA = (ODSA_t)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "OutputDebugStringA");
@@ -858,6 +1103,7 @@ void mainCRTStartup(void) {
         p = 0;
         for (k = 0; k < (int)(sizeof mods / sizeof mods[0]); ++k) p += iat_patch(GetModuleHandleW(mods[k]), "fopen", (void *)hook_fopen);
         lg("patched fopen in %d IAT slot(s) (real fopen=%p)", p, (void *)g_real_fopen);
+#endif
         /* THE FIX: give PPL task continuations a working UI-thread context so async asset-load completions run on the
          * render thread instead of being lost on the thread pool (patch CaptureUiThreadContext in its two importers,
          * GeometryJumpComponent.dll + libcocos2d.dll; see the UI-thread-context block above). */
@@ -872,6 +1118,7 @@ void mainCRTStartup(void) {
          * the first 9_3-only texture-upload path removed it with DRIVER_INTERNAL_ERROR (ANGLE debug.txt:
          * Image11::createStagingTexture failed).  Clamp that requested level to the device's ACTUAL max (per-device policy,
          * NOT a blanket forced 9_1): 9_1 device -> r6=1, 9_2 -> r6=2, 9_3+ -> leave the game's default. */
+#if !defined(WIN32CRAFT_LEPSWORLD3)
         { unsigned char idx = (fl == D3D_FEATURE_LEVEL_9_1) ? 1 : (fl == D3D_FEATURE_LEVEL_9_2) ? 2 : 3;
           if (idx < 3) {
               int a = code_patch(hComp, 0x363fc, 0x03, idx);                   /* default FL9_3 request -> device max */
@@ -879,8 +1126,28 @@ void mainCRTStartup(void) {
               lg("ANGLE FL clamp: device fl=0x%x -> idx %d, patched %d site(s)", (unsigned)fl, idx, a + b);
           } else lg("ANGLE FL clamp: device fl=0x%x >= 9_3, no clamp needed", (unsigned)fl);
         }
+#endif
     }
 
+#if defined(WIN32CRAFT_LEPSWORLD3)
+    /* Lep's WinMD + shell: default-activate CppToCsDelegate, then SetCallback at slot 6. */
+    {
+        static const GUID iid_callback_public = {0x1ae270ea,0x7ad5,0x391b,{0xa9,0xe3,0x71,0x71,0x41,0x5e,0x01,0x61}};
+        const wchar_t *cls = L"PhoneDirect3DXamlAppComponent.CppToCsHelper.CppToCsDelegate";
+        void *helper = NULL;
+        pWindowsCreateString(cls, wlen(cls), &hsClass);
+        hr = pDllGetActivationFactory(hsClass, &factory); pWindowsDeleteString(hsClass);
+        lg("DllGetActivationFactory(CppToCsDelegate) hr=0x%x", (unsigned)hr);
+        if (FAILED(hr) || !factory) ExitProcess(6);
+        hr = VCALL(factory, 6, HRESULT(STDMETHODCALLTYPE*)(void*,void**))(factory, &helper);
+        if (SUCCEEDED(hr) && helper)
+            hr = VCALL(helper, 0, HRESULT(STDMETHODCALLTYPE*)(void*,const GUID*,void**))(helper, &iid_callback_public, &statics);
+        if (FAILED(hr) || !statics) { lg("FATAL: activate CppToCsDelegate hr=0x%x", (unsigned)hr); ExitProcess(6); }
+        hr = VCALL(statics, 6, HRESULT(STDMETHODCALLTYPE*)(void*,void*))(statics, &g_callback);
+        lg("CppToCsDelegate.SetCallback hr=0x%x", (unsigned)hr);
+        if (FAILED(hr)) ExitProcess(6);
+    }
+#else
     /* step 2: BroswerEventHelper.SetCallback(ICallback) */
     pWindowsCreateString(L"PhoneDirect3DXamlAppComponent.BroswerEventHelper", wlen(L"PhoneDirect3DXamlAppComponent.BroswerEventHelper"), &hsClass);
     hr = pDllGetActivationFactory(hsClass, &factory); pWindowsDeleteString(hsClass);
@@ -893,12 +1160,18 @@ void mainCRTStartup(void) {
             lg("  SetCallback(host ICallback) hr=0x%x", (unsigned)hr);
         }
     }
+#endif
 
     /* step 3: Direct3DInterop factory -> CreateInstance(0) -> QI default interface */
     pWindowsCreateString(L"PhoneDirect3DXamlAppComponent.Direct3DInterop", wlen(L"PhoneDirect3DXamlAppComponent.Direct3DInterop"), &hsClass);
     hr = pDllGetActivationFactory(hsClass, &factory); pWindowsDeleteString(hsClass);
     lg("DllGetActivationFactory(Direct3DInterop) hr=0x%x factory=%p", (unsigned)hr, factory);
     if (FAILED(hr) || !factory) { lg("FATAL: no Direct3DInterop factory"); ExitProcess(6); }
+#if defined(WIN32CRAFT_LEPSWORLD3)
+    hr = VCALL(factory, 6, HRESULT(STDMETHODCALLTYPE*)(void*,void**))(factory, &interopUnk);
+    lg("  ActivateInstance(Direct3DInterop) hr=0x%x interop=%p", (unsigned)hr, interopUnk);
+    if (FAILED(hr) || !interopUnk) ExitProcess(6);
+#else
     { void *ifac = NULL;
       hr = VCALL(factory, 0, HRESULT(STDMETHODCALLTYPE*)(void*,const GUID*,void**))(factory, &IID_InteropFactory, &ifac);
       lg("  QI __IDirect3DInteropFactory hr=0x%x ifac=%p", (unsigned)hr, ifac);
@@ -907,6 +1180,7 @@ void mainCRTStartup(void) {
       lg("  CreateInstance(0) hr=0x%x interop=%p", (unsigned)hr, interopUnk);
       if (FAILED(hr) || !interopUnk) { lg("FATAL"); ExitProcess(6); }
     }
+#endif
     hr = VCALL(interopUnk, 0, HRESULT(STDMETHODCALLTYPE*)(void*,const GUID*,void**))(interopUnk, &IID_InteropPublic, &interop);
     lg("  QI __IDirect3DInteropPublicNonVirtuals hr=0x%x interop=%p", (unsigned)hr, interop);
     if (FAILED(hr) || !interop) { lg("FATAL"); ExitProcess(6); }
@@ -914,11 +1188,11 @@ void mainCRTStartup(void) {
 
     /* step 4: set_WindowBounds(landscape DIP size) + the 3 delegates */
     wb.Width = (float)RTH; wb.Height = (float)RTW;   /* landscape 800x480 */
-    hr = VCALL(interop, 19, HRESULT(STDMETHODCALLTYPE*)(void*,WF_Size))(interop, wb);
+    hr = VCALL(interop, HOST_BOUNDS_SLOT, HRESULT(STDMETHODCALLTYPE*)(void*,WF_Size))(interop, wb);
     lg("  set_WindowBounds(%d,%d) hr=0x%x", (int)wb.Width, (int)wb.Height, (unsigned)hr);
-    VCALL(interop, 20, HRESULT(STDMETHODCALLTYPE*)(void*,void*))(interop, &g_evt_delegate);
-    VCALL(interop, 21, HRESULT(STDMETHODCALLTYPE*)(void*,void*))(interop, &g_mbx_delegate);
-    VCALL(interop, 22, HRESULT(STDMETHODCALLTYPE*)(void*,void*))(interop, &g_edt_delegate);
+    VCALL(interop, HOST_DELEGATE_SLOT, HRESULT(STDMETHODCALLTYPE*)(void*,void*))(interop, &g_evt_delegate);
+    VCALL(interop, HOST_DELEGATE_SLOT + 1, HRESULT(STDMETHODCALLTYPE*)(void*,void*))(interop, &g_mbx_delegate);
+    VCALL(interop, HOST_DELEGATE_SLOT + 2, HRESULT(STDMETHODCALLTYPE*)(void*,void*))(interop, &g_edt_delegate);
     lg("  SetCocos2d{Event,MessageBox,EditBox}Delegate done");
 
     /* step 5: CreateContentProvider -> QI native; QI handler -> SetManipulationHost */
@@ -940,7 +1214,25 @@ void mainCRTStartup(void) {
     /* step 7: create the window + landscape swap chain, then run the message + Draw loop (one thread owns the D3D11 context) */
     {
         HWND hwnd = make_window();
-        MSG msg;
+        DWORD interval = 0;
+        float ms_per_tick = 0;
+        LARGE_INTEGER freq;
+        wchar_t limit[5];
+        DWORD hz = 0, i, len = GetEnvironmentVariableW(L"UNFETTERWRAPPER_FPS", limit, ARRAYSIZE(limit));
+        if (!len) len = GetEnvironmentVariableW(L"WIN32CRAFT_FPS", limit, ARRAYSIZE(limit));
+        if (len && len < ARRAYSIZE(limit)) {
+            for (i = 0; i < len && limit[i] >= L'0' && limit[i] <= L'9'; ++i)
+                hz = hz * 10 + (limit[i] - L'0');
+            if (i != len || hz < 30 || hz > 240) hz = 0;
+        }
+#if defined(WIN32CRAFT_LEPSWORLD3)
+        if (!hz || hz > 60) hz = 60;
+#endif
+        if (hz && QueryPerformanceFrequency(&freq)) {
+            interval = (DWORD)((float)freq.LowPart / (float)hz + 0.5f);
+            ms_per_tick = 1000.f / (float)freq.LowPart;
+            lg("  Frame limit %u Hz", (unsigned)hz);
+        }
         if (!hwnd) { lg("FATAL: window creation failed err=%u", (unsigned)GetLastError()); ExitProcess(8); }
         lg("window created %p (%dx%d landscape)", (void *)hwnd, g_win_w, g_win_h);
         if (!present_init(hwnd, rt)) { lg("FATAL: present init failed"); ExitProcess(8); }
@@ -949,14 +1241,19 @@ void mainCRTStartup(void) {
           ID3D11DeviceContext_ClearRenderTargetView(g_ctx, g_bbrtv, c0); IDXGISwapChain1_Present(g_sc, 1, 0); }
 
         for (frame = 0; !g_quit && !g_want_quit; ++frame) {
-            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); if (msg.message == WM_QUIT) g_quit = 1; }
+            pump_frame(interval, ms_per_tick);
             if (g_quit || g_want_quit) break;
             disp_drain();   /* run any PPL task continuations marshaled to this render thread (async asset-load completions) */
             pt.QuadPart = 0; desired.Width = desired.Height = 0;
             VCALL(native, 5, HRESULT(STDMETHODCALLTYPE*)(void*,const LARGE_INTEGER*,WF_Size*))(native, &pt, &desired);   /* PrepareResources */
             g_additional_frame = 0;
             hr = VCALL(native, 6, HRESULT(STDMETHODCALLTYPE*)(void*,void*,void*,void*))(native, device, ctx, rtv);        /* Draw -> the portrait RT */
+#if defined(WIN32CRAFT_LEPSWORLD3)
+            if (!frame && SUCCEEDED(hr)) leps_install_clock();
+            if (frame && frame % 300 == 0) lg("  scheduler steps=%u", leps_steps);
+#endif
             disp_drain();   /* again after Draw, so a completion that fired during Draw registers before the next frame */
+#ifndef NDEBUG
             if (frame < 5 || (frame % 60) == 0) lg("  Draw #%d hr=0x%x", frame, (unsigned)hr);
             if (FAILED(hr)) { lg("  Draw #%d FAILED hr=0x%x removedReason=0x%x", frame, (unsigned)hr, (unsigned)ID3D11Device_GetDeviceRemovedReason(device)); }
             /* pinpoint: the FIRST frame the device goes away, with the last asset opened -> which texture upload killed it */
@@ -968,22 +1265,36 @@ void mainCRTStartup(void) {
             if (frame == 300 || frame == 900)
                 lg("  [counters @%d] fopen=%ld cutc_cap=%ld cutc_sta=%ld ctx_calls=%ld", frame,
                    g_fopen_count, g_cutc_cap, g_cutc_sta, g_ctx_calls);
-            if (frame == 0)   dump_rt_bmp(rt, L"gd_frame.bmp");        /* first frame */
-            if (frame == 900) dump_rt_bmp(rt, L"gd_frame_900.bmp");   /* ~15 s in: has the loading screen progressed? */
+            if (!g_play && frame == 0)   dump_rt_bmp(rt, HOST_FRAME_NAME);
+            if (!g_play && frame == 900) dump_rt_bmp(rt, HOST_FRAME_LATE_NAME);
             /* per-second health probe: static RE says the loader is a synchronous 14-step chain that almost certainly
              * FINISHES (menu music = step 13), so the freeze is most likely a dead GL/device at the first menu frame while
              * the host keeps presenting the stale portrait RT.  These lines settle it: a changing RT checksum = live
              * rendering; a frozen checksum + removedReason/Present!=0 = device lost (likely the ANGLE FL9_3-vs-9_1 gap). */
-            if (frame && (frame % 60) == 0) {
+            if (g_play && frame && (frame % 60) == 0) {
+                lg("  [health @%d] tick=%u present=0x%x removed=0x%x", frame, (unsigned)GetTickCount(),
+                   (unsigned)g_last_present_hr, (unsigned)ID3D11Device_GetDeviceRemovedReason(device));
+            } else if (frame && (frame % 60) == 0) {
                 unsigned sum = rt_checksum(rt); HRESULT dr = ID3D11Device_GetDeviceRemovedReason(device);
                 lg("  [health @%d] rtsum=0x%x %s present=0x%x removed=0x%x", frame, sum,
                    sum == g_rt_sum_prev ? "(FROZEN)" : "(changing)", (unsigned)g_last_present_hr, (unsigned)dr);
                 g_rt_sum_prev = sum;
             }
-            present_frame();    /* sample the portrait RT into the landscape back buffer, 90-deg CCW, and Present */
+#endif
+            present_frame();    /* rotate the portrait RT into the landscape back buffer and Present */
+#ifndef NDEBUG
+            if (g_trace_present) {
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                lg("  input present frame=%d qpc=%u:%u", frame, (unsigned)now.HighPart, (unsigned)now.LowPart);
+                g_trace_present = 0;
+            }
+#endif
         }
-        lg("==== gd_host exiting after %d frames ====", frame);
+        lg("==== %S exiting after %d frames ====", HOST_TITLE, frame);
     }
+#ifndef NDEBUG
     if (g_log != INVALID_HANDLE_VALUE) CloseHandle(g_log);
+#endif
     ExitProcess(0);
 }

@@ -35,7 +35,7 @@ BAT_NAME = "Open-Saves-Folder.bat"
 LNK_NAME = "Open-Saves-Folder.lnk"
 
 BAT = """@echo off
-rem Win32Craft - open the folder where this app keeps its saves.
+rem Open the folder where this app keeps its saves.
 rem {app}
 rem The game creates the folder on its first start; this creates it too if it is still missing.
 setlocal

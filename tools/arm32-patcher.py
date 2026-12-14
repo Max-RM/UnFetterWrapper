@@ -776,14 +776,14 @@ PROFILE_REDCON = {
               "redcon_redcon-startup.md (call site 0x13A55A); same take-over as v0_10_4 (WinMain thunk bytes identical)",
     "identify": {
         "exe_names": ["Redcon.exe"],
-        "patched_exe_names": ["Win32Craft.Redcon-arm32.exe"],
+        "patched_exe_names": ["UnFetterWrapper.Redcon-arm32.exe", "Win32Craft.Redcon-arm32.exe"],
         "manifest": {"name": "Hexage.REDCON1", "version": "1.3.0.0", "arch": "arm",
                      "executable": "Redcon.exe", "dependency": "Microsoft.VCLibs.120.00.Phone"},
         "class_markers": ["Windows.UI.Xaml.Application"],
     },
     "exe": {
         "file": "Redcon.exe",
-        "output_name": "Win32Craft.Redcon-arm32.exe",
+        "output_name": "UnFetterWrapper.Redcon-arm32.exe",
         "input": {
             "sha256": "3aca126692e56183e2e70eb35a0b66018ee14ccef0c42c853e056bb4d17b5f74",
             "size": 1941504, "machine": 0x1C4, "number_of_sections": 5,
@@ -806,15 +806,15 @@ PROFILE_REDCON = {
         "new_section": {
             "name": ".d3imp", "characteristics": 0xC0000040,   # initialized data, R+W, NOT executable
             "expect_rva": 0x1E0000, "expect_raw_offset": 0x1DA000, "expect_raw_size": 0x200,
-            "expect_vsize": 0x1EC, "expect_size_of_image": 0x1E1000,
+            "expect_vsize": 0x1F0, "expect_size_of_image": 0x1E1000,
         },
-        "import_add": {"dll": "win32craft.dll", "exports": ["Win32Bootstrap"]},
+        "import_add": {"dll": "UnFetterWrapper.DLL", "exports": ["Win32Bootstrap"]},
         "bootstrap": {
             "export": "Win32Bootstrap",
             "call_site": {"rva": 0x13A55A, "kind": "bl", "old": "00f0dff9", "old_target": 0x13A91C,
                           "new": "06f0a9ff"},
             "trampoline": {"kind": "pic_ldr_ip", "section": ".text", "rva": 0x1414B0, "slack": 0x150,
-                           "expect_literal": 0x9ED2C},
+                           "expect_literal": 0x9ED30},
         },
         "checksum": "keep",
         "base_relocs": "keep",
@@ -823,7 +823,7 @@ PROFILE_REDCON = {
     "companions": [dict(c) for c in PROFILE_0104["companions"]],   # the same three VC120 Phone DLLs
     "companion_sources": PROFILE_0104["companion_sources"],
     "ship_notes": [
-        "win32craft.dll (shared host, exports Win32Bootstrap) next to the exe",
+        "UnFetterWrapper.DLL (exports Win32Bootstrap) next to the exe",
         "res\\ (game data) next to the exe; ASCII-only, short install path (the game copies it into a 256-byte buffer)",
         "Windows RT 8.1: UCRT overlay + api-set shims as for v0_10_4; run loadcheck first",
     ],
@@ -2390,6 +2390,9 @@ def cmd_patch(args: argparse.Namespace) -> int:
     marker = None
     if profile.get("game_type"):
         marker = prepare_mcbe_package(out)
+    elif profile["name"] == "redcon":
+        marker = out / ".UnFetterWrapper"
+        marker.write_bytes(b"REDCON 1\n")
     out_name = args.exe_name or spec["output_name"]
     (out / out_name).write_bytes(patched)
     say(f"wrote {out / out_name}  sha256 {report['output']['sha256']}  {report['output']['size']} bytes  "

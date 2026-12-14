@@ -180,6 +180,9 @@ extern wchar_t Win32CraftLogPathW[];   /* win32_host.c: absolute path of the fil
 extern UINT Win32CraftLogPrefix(char *out, UINT capacity);   /* win32_host.c: "[  1234 ms T0a3c] " (shared clock + thread id) */
 static void compat_log(const char *text)
 {
+#ifdef NDEBUG
+    return;
+#endif
     char line[640];
     char debug_value[8];
     DWORD length = 0, written = 0, debug_length;
@@ -195,7 +198,7 @@ static void compat_log(const char *text)
     }
     line[length++] = '\r';
     line[length++] = '\n';
-    file = CreateFileW(Win32CraftLogPathW[0] ? Win32CraftLogPathW : L"win32craft.log", 4, 3, NULL, 4, 0x80, NULL);
+    file = CreateFileW(Win32CraftLogPathW[0] ? Win32CraftLogPathW : HOST_LOG_PATH, 4, 3, NULL, 4, 0x80, NULL);
     if (file != INVALID_HANDLE_VALUE) {
         WriteFile(file, line, length, &written, NULL);
         CloseHandle(file);

@@ -244,7 +244,7 @@ static const X104Profile x104_profile_mcpe0104 = {
 
 /* REDCON 1 1.3.0.0 (Hexage): games_recon/redcon_*.md; values confirmed by tools/arm32-patcher.py --profile redcon */
 static const X104Profile x104_profile_redcon = {
-    "redcon", "REDCON 1 1.3.0.0", "REDCON 1 - Win32Craft", L"Win32CraftRedcon", L"Win32Craft - REDCON 1",
+    "redcon", "REDCON 1 1.3.0.0", "REDCON 1 - UnFetterWrapper", L"UnFetterWrapperRedcon", L"UnFetterWrapper - REDCON 1",
     0x001E1000u, 0x001E0000u, 0x0013A445u, 6, 0x0013A55Au, { 0x06, 0xf0, 0xa9, 0xff }, 0x001414B0u, 0x0013A91Cu,
     0,
     L"Win32Craft\\Redcon", "%APPDATA%\\Win32Craft\\Redcon"
@@ -252,7 +252,7 @@ static const X104Profile x104_profile_redcon = {
 
 /* Hill Climb Racing 1.27.0.32 (Fingersoft): Cocos2d-x 2.2.5 + ANGLE, WP8.1 XAML page with a SwapChainPanel */
 static const X104Profile x104_profile_hcr = {
-    "hillclimbracing", "Hill Climb Racing 1.27.0.32", "Hill Climb Racing - Win32Craft", L"HCRWin32", L"Win32Craft - Hill Climb Racing",
+    "hillclimbracing", "Hill Climb Racing 1.27.0.32", "Hill Climb Racing - UnFetterWrapper", L"HCRWin32", L"UnFetterWrapper - Hill Climb Racing",
     0x001C9000u, 0x001C8000u, 0x0011A179u, 7, 0x0011A28Eu, { 0x00, 0xf0, 0x5f, 0xfe }, 0x0011AF50u, 0x0011A664u,
     X104_FEAT_XAML_PAGE | X104_FEAT_SM4_SHADERS | X104_FEAT_KEYBOARD_PAD | X104_FEAT_FL9_LIE,
     L"Win32Craft\\HillClimbRacing", "%APPDATA%\\Win32Craft\\HillClimbRacing"
@@ -284,6 +284,11 @@ static DWORD x104_iat_fact(DWORD mcpe_rva)
  * 2. logging  (the ONLY feedback channel of a device run: log generously, every failure path must name what failed)
  * ====================================================================================================================== */
 /* printf-style log line (wsprintfA rules: %s %d %u %x %lu %08lx %p %c, NO floats; at most 1024 characters) */
+#ifdef NDEBUG
+#define x104_logf(...) ((void)0)
+#define X104_LOG_LIMITED(...) ((void)0)
+#define X104_TRACE(...) ((void)0)
+#else
 static void x104_logf(const char *format, ...)
 {
     char line[1100];                                   /* wvsprintfA writes at most 1024 characters */
@@ -300,6 +305,7 @@ static void x104_logf(const char *format, ...)
 
 /* chatty per-call tracing, only with --trace-fakes (x104.opt_trace) */
 #define X104_TRACE(...)  do { if (x104.opt_trace) x104_logf(__VA_ARGS__); } while (0)
+#endif
 
 static void x104_format_guid(char *out, const GUID *iid)
 {
@@ -1680,7 +1686,9 @@ static volatile LONG x104_present_throttled;
 
 static void x104_present_begin(void)
 {
+#ifndef NDEBUG
     InterlockedIncrement(&arm32_boot_frames_started);
+#endif
 }
 
 /* SyncInterval actually passed to the real Present (--vsync turns the game's 0 into 1) */
@@ -1726,6 +1734,7 @@ static void x104_present_pace(void)
 /* render thread, AFTER the real Present */
 static void x104_present_end(HRESULT hr, UINT sync, UINT flags)
 {
+#ifndef NDEBUG
     LONG frame = InterlockedIncrement(&arm32_boot_frames_done);
     DWORD now = GetTickCount();
     DWORD frame_ms = x104_present_last_tick ? now - x104_present_last_tick : 0;
@@ -1748,6 +1757,7 @@ static void x104_present_end(HRESULT hr, UINT sync, UINT flags)
     }
     arm32_boot_note_frame(frame, x104_present_first_tick, frame_ms);
     x104_present_last_tick = now;
+#endif
 }
 
 /* ======================================================================================================================

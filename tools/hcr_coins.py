@@ -65,7 +65,7 @@ CAVE_DIRECT = bytes.fromhex(
 )
 
 SWITCH_TITLE = "GET COINS: free coin packs (no Store)"
-EXE_NAME = "Win32Craft.HillClimbRacing.exe"
+EXE_NAME = "UnFetterWrapper.HillClimbRacing.exe"
 
 
 def config_dict() -> dict:

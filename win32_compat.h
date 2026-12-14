@@ -385,6 +385,15 @@ extern BOOL WINAPI VirtualFree(LPVOID,SIZE_T,DWORD);
 extern BOOL WINAPI FlushInstructionCache(HANDLE,LPCVOID,SIZE_T);
 extern BOOL WINAPI ReadProcessMemory(HANDLE,LPCVOID,LPVOID,SIZE_T,SIZE_T*);
 extern HMODULE WINAPI GetModuleHandleW(LPCWSTR);
+extern HMODULE WINAPI GetModuleHandleA(const char *);
+extern BOOL WINAPI IsWindow(HWND);
+#ifdef UNFETTER_WRAPPER
+#define HOST_LOG_PATH L"UnFetterWrapper.log"
+#define HOST_BRAND "UnFetterWrapper"
+#else
+#define HOST_LOG_PATH L"win32craft.log"
+#define HOST_BRAND "Win32Craft"
+#endif
 extern DWORD WINAPI GetEnvironmentVariableA(LPCSTR,LPSTR,DWORD);
 extern void WINAPI OutputDebugStringA(LPCSTR);
 extern HMODULE WINAPI LoadLibraryW(LPCWSTR);

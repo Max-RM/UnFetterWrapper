@@ -4,7 +4,7 @@ It gathers, into one folder the user copies to the device and runs:
   - loadcheck.exe (built by build_loadcheck_arm32.bat, with the GD module list)
   - the 8 GD native DLLs from Geometry_Dash_2.0.1.0/ (fmodex_80_arm.dll gets its APPCONTAINER bit cleared)
   - the app-local VC110 trio (msvcr110/msvcp110/vccorlib110) from the VCLibs110 appx
-  - the two Win32Craft shims (PhoneAppModelHost.dll, PhoneAudioSes.dll) from dist-gd/
+  - the two UnFetterWrapper shims (PhoneAppModelHost.dll, PhoneAudioSes.dll) from dist-gd/
 
 Running loadcheck.exe there LoadLibrary+GetProcAddress's every import of every module through the real OS loader;
 "RESULT: 0 problem(s)" proves the whole GD import chain resolves before any host code exists (gd-deps F11).
@@ -54,7 +54,9 @@ def main():
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
     os.makedirs(OUT)
-    report = ["Win32Craft - Geometry Dash dependency check (M0a)", ""]
+    report = ["UnFetterWrapper - Geometry Dash dependency check (M0a)", ""]
+    with open(os.path.join(OUT, ".UnFetterWrapper"), "wb") as marker:
+        marker.write(b"Geometry Dash\n")
 
     shutil.copyfile(LOADCHECK, os.path.join(OUT, "loadcheck.exe"))
     report.append("loadcheck.exe <- dist-arm32 (GD module list)")
@@ -90,13 +92,13 @@ def main():
         shutil.copyfile(src, os.path.join(OUT, n))
         if not machine_is_armnt(os.path.join(OUT, n)):
             print("ERROR: %s is not ARMNT" % n); return 5
-    report.append("Win32Craft shims: " + ", ".join(SHIM_DLLS))
+    report.append("UnFetterWrapper shims: " + ", ".join(SHIM_DLLS))
 
     with open(os.path.join(OUT, "run_loadcheck.bat"), "w", newline="\r\n") as f:
         f.write("@echo off\r\n")
         f.write('"%~dp0loadcheck.exe" "%~dp0."\r\n')
     with open(os.path.join(OUT, "README.txt"), "w", newline="\r\n") as f:
-        f.write("Geometry Dash - dependency check (Win32Craft M0a)\r\n\r\n")
+        f.write("Geometry Dash - dependency check (UnFetterWrapper M0a)\r\n\r\n")
         f.write("Copy this whole folder to the Surface 2 / Surface RT, then run run_loadcheck.bat (or loadcheck.exe).\r\n")
         f.write("It checks that every DLL import of the Geometry Dash native stack resolves on this device.\r\n")
         f.write("Expected last line: '==== RESULT: 0 problem(s) ===='.\r\n")

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Lep's World 3 (software, VNC 5901)
+Comment=UnFetterWrapper ARM32 / Wine
+Exec=lxterminal --command=/home/MaxRM/WinTest/scripts/leps-world3.sh
+Icon=applications-games
+Terminal=false
+Categories=Game;

@@ -1,12 +1,12 @@
-"""Assemble the Win32Craft hand-off bundle to send to the friend (runnable games + source + the hand-off doc).
+"""Assemble the UnFetterWrapper hand-off bundle (runnable games + source + the hand-off doc).
 
-Layout produced under dist-handoff/Win32Craft_Handoff/:
+Layout produced under dist-handoff/UnFetterWrapper_Handoff/:
   HANDOFF_FOR_FRIEND.md          the hand-off document (must already exist at the repo root)
   README.txt                     one-screen index of the bundle
   runnable/                       the three built, device-runnable game packages (contain extracted game DLLs/assets)
-    REDCON_1.3.0.0_ARM32_Win32Craft.zip
-    BadPiggiesRebooted_1.0.0.0_ARM_Win32Craft.zip
-    GeometryDash_M1_host.zip
+    REDCON_1.3.0.0_ARM32_UnFetterWrapper.zip
+    BadPiggiesRebooted_1.0.0.0_ARM_UnFetterWrapper.zip
+    GeometryDash_2.0.1.0_ARM32_UnFetterWrapper.zip
     gd_frame.png                 proof: Geometry Dash's splash rendered through the host at FL 9_1
   source.zip                     the Win32Craft SOURCE + tooling to continue (NO game folders / appx / xap / pdf)
 
@@ -15,14 +15,14 @@ Source is an ALLOWLIST so no copyrighted game content can leak. Run: python -I t
 import os, shutil, zipfile, sys, fnmatch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "dist-handoff", "Win32Craft_Handoff")
+OUT = os.path.join(ROOT, "dist-handoff", "UnFetterWrapper_Handoff")
 DOC = os.path.join(ROOT, "HANDOFF_FOR_FRIEND.md")
 
 # runnable packages: (source path, name inside runnable/)
 RUNNABLE = [
-    (os.path.join(ROOT, "dist-redcon", "REDCON_1.3.0.0_ARM32_Win32Craft.zip"), "REDCON_1.3.0.0_ARM32_Win32Craft.zip"),
-    (os.path.join(ROOT, "dist-badpiggies", "BadPiggiesRebooted_1.0.0.0_ARM_Win32Craft.zip"), "BadPiggiesRebooted_1.0.0.0_ARM_Win32Craft.zip"),
-    (os.path.join(ROOT, "dist-gd-host.zip"), "GeometryDash_1.0.0.0_ARM32_Win32Craft.zip"),
+    (os.path.join(ROOT, "dist-redcon", "REDCON_1.3.0.0_ARM32_UnFetterWrapper.zip"), "REDCON_1.3.0.0_ARM32_UnFetterWrapper.zip"),
+    (os.path.join(ROOT, "dist-badpiggies", "BadPiggiesRebooted_1.0.0.0_ARM_UnFetterWrapper.zip"), "BadPiggiesRebooted_1.0.0.0_ARM_UnFetterWrapper.zip"),
+    (os.path.join(ROOT, "dist-gd-host.zip"), "GeometryDash_2.0.1.0_ARM32_UnFetterWrapper.zip"),
     (os.path.join(ROOT, "dist-gd", "gd_frame_900.png"), "gd_gameplay.png"),
 ]
 
@@ -124,17 +124,17 @@ def main():
     nsrc = build_source_zip(os.path.join(OUT, "source.zip"))
 
     with open(os.path.join(OUT, "README.txt"), "w", newline="\r\n") as f:
-        f.write("Win32Craft - hand-off bundle\r\n")
+        f.write("UnFetterWrapper - hand-off bundle\r\n")
         f.write("============================\r\n\r\n")
         f.write("Running UWP / Windows Phone ARM32 games as native Win32 on ARM Windows.\r\n\r\n")
         f.write("START HERE: open HANDOFF_FOR_FRIEND.md (full status, how to run each game, how it works, how to continue).\r\n")
         f.write("Per-game continuation docs: HANDOFF_GD_IMPROVEMENTS.md (Geometry Dash), HANDOFF_BADPIGGIES_MODS.md (Bad\r\n")
         f.write("Piggies), HANDOFF_FOR_BADPIGGIES_DEV.md (a bug report for the BP mod author).\r\n\r\n")
         f.write("runnable/ - the three built packages (copy to an ARM Windows device, Developer Mode on):\r\n")
-        f.write("  REDCON_1.3.0.0_ARM32_Win32Craft.zip           Redcon - runs (sound+music, ~30 fps)\r\n")
-        f.write("  BadPiggiesRebooted_1.0.0.0_ARM_Win32Craft.zip Bad Piggies - renders+runs at D3D11 FL 9_1\r\n")
-        f.write("  GeometryDash_1.0.0.0_ARM32_Win32Craft.zip     Geometry Dash - PLAYS at FL 9_1 (extract to a NON-root\r\n")
-        f.write("                                                folder e.g. Desktop, then run gd_host.exe)\r\n")
+        f.write("  REDCON_1.3.0.0_ARM32_UnFetterWrapper.zip\r\n")
+        f.write("  BadPiggiesRebooted_1.0.0.0_ARM_UnFetterWrapper.zip\r\n")
+        f.write("  GeometryDash_2.0.1.0_ARM32_UnFetterWrapper.zip\r\n")
+        f.write("  Extract Geometry Dash to a non-root folder and run UnFetterWrapper.GeometryDash.exe.\r\n")
         f.write("  gd_gameplay.png                               proof: live GD gameplay rendered at FL 9_1\r\n\r\n")
         f.write("source.zip - the Win32Craft source + tooling to continue (extracts to Win32Craft_src/).\r\n")
         f.write("  No game folders / .appx / .xap are included; use your own game copies to rebuild packages.\r\n")
