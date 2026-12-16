@@ -21529,9 +21529,535 @@ static void mc115_submit_newline(void)
             ++logged;
             log_line("1.1.5 enter submitted as a newline");
         }
-    } __except (1) {
+    }     __except (1) {
         log_line("1.1.5 enter newline faulted");
     }
+}
+
+/* The chat line is drawn from TextItems applied at the caret, and the caret
+ * itself is a CaretLocationItem (type 4, index at +8) on the same queue.
+ * UWP moves that index from the TextBox. There is no TextBox here, so the
+ * caret stayed on the last character and arrows were delivered as look keys.
+ * While a field is open the host keeps the UTF-8 line and the caret in
+ * UTF-16 units, which is the unit SelectionStart uses. */
+#define MC115_EDIT_MAX 480
+static char mc115_edit[MC115_EDIT_MAX];
+static unsigned mc115_edit_bytes;
+static unsigned mc115_edit_caret;
+static unsigned mc115_edit_anchor;
+static BOOL mc115_edit_ready;
+static BOOL mc115_edit_was_active;
+
+static unsigned mc115_utf8_next(const char *text, unsigned length, unsigned *codepoint)
+{
+    const BYTE *bytes = (const BYTE *)text;
+    if (!length) {
+        *codepoint = 0;
+        return 0;
+    }
+    if (bytes[0] < 0x80) {
+        *codepoint = bytes[0];
+        return 1;
+    }
+    if ((bytes[0] & 0xe0) == 0xc0 && length >= 2 && (bytes[1] & 0xc0) == 0x80) {
+        *codepoint = ((unsigned)(bytes[0] & 0x1f) << 6) | (bytes[1] & 0x3f);
+        return 2;
+    }
+    if ((bytes[0] & 0xf0) == 0xe0 && length >= 3 &&
+        (bytes[1] & 0xc0) == 0x80 && (bytes[2] & 0xc0) == 0x80) {
+        *codepoint = ((unsigned)(bytes[0] & 0x0f) << 12) |
+            ((unsigned)(bytes[1] & 0x3f) << 6) | (bytes[2] & 0x3f);
+        return 3;
+    }
+    if ((bytes[0] & 0xf8) == 0xf0 && length >= 4 &&
+        (bytes[1] & 0xc0) == 0x80 && (bytes[2] & 0xc0) == 0x80 &&
+        (bytes[3] & 0xc0) == 0x80) {
+        *codepoint = ((unsigned)(bytes[0] & 0x07) << 18) |
+            ((unsigned)(bytes[1] & 0x3f) << 12) |
+            ((unsigned)(bytes[2] & 0x3f) << 6) | (bytes[3] & 0x3f);
+        return 4;
+    }
+    *codepoint = bytes[0];
+    return 1;
+}
+
+static unsigned mc115_edit_units(void)
+{
+    unsigned index = 0;
+    unsigned units = 0;
+    while (index < mc115_edit_bytes) {
+        unsigned codepoint = 0;
+        unsigned step = mc115_utf8_next(mc115_edit + index, mc115_edit_bytes - index, &codepoint);
+        if (!step) break;
+        units += codepoint >= 0x10000u ? 2u : 1u;
+        index += step;
+    }
+    return units;
+}
+
+static unsigned mc115_byte_for_units(unsigned units)
+{
+    unsigned index = 0;
+    unsigned seen = 0;
+    while (index < mc115_edit_bytes && seen < units) {
+        unsigned codepoint = 0;
+        unsigned step = mc115_utf8_next(mc115_edit + index, mc115_edit_bytes - index, &codepoint);
+        if (!step) break;
+        seen += codepoint >= 0x10000u ? 2u : 1u;
+        index += step;
+    }
+    return index;
+}
+
+static unsigned mc115_codepoint_before(unsigned units, unsigned *width)
+{
+    unsigned index = 0;
+    unsigned seen = 0;
+    unsigned previous = 0;
+    unsigned previous_width = 1;
+    if (!units) {
+        *width = 0;
+        return 0;
+    }
+    while (index < mc115_edit_bytes && seen < units) {
+        unsigned codepoint = 0;
+        unsigned step = mc115_utf8_next(mc115_edit + index, mc115_edit_bytes - index, &codepoint);
+        unsigned take;
+        if (!step) break;
+        take = codepoint >= 0x10000u ? 2u : 1u;
+        previous = codepoint;
+        previous_width = take;
+        seen += take;
+        index += step;
+    }
+    *width = previous_width;
+    return previous;
+}
+
+static BOOL mc115_word_char(unsigned codepoint)
+{
+    if (codepoint >= '0' && codepoint <= '9') return TRUE;
+    if (codepoint >= 'A' && codepoint <= 'Z') return TRUE;
+    if (codepoint >= 'a' && codepoint <= 'z') return TRUE;
+    return codepoint >= 128;
+}
+
+static void mc115_post_caret(unsigned index)
+{
+    typedef void *(*Mc115CaretFn)(void **, const int *);
+    typedef void (*Mc115EnqueueFn)(void *, void **);
+    static const BYTE caret_prologue[] = { 0x2d, 0xe9, 0x30, 0x48, 0x0d, 0xf1, 0x08, 0x0b };
+    static const BYTE enqueue_prologue[] = { 0x2d, 0xe9, 0xf0, 0x48, 0x0d, 0xf1, 0x10, 0x0b };
+    BYTE *hid = mc115_hid_controller();
+    void *handler;
+    void *item_slot = NULL;
+    int caret = (int)index;
+    static unsigned logged;
+    char line[120];
+
+    if (!hid || !game_image || IsBadReadPtr(hid + 0x10, sizeof(void *))) return;
+    handler = *(void **)(hid + 0x10);
+    if (!handler) return;
+    if (memcmp(game_image + 0x00517AA0u, caret_prologue, sizeof(caret_prologue)) != 0 ||
+        memcmp(game_image + 0x00486278u, enqueue_prologue, sizeof(enqueue_prologue)) != 0) {
+        if (logged < 2) {
+            ++logged;
+            log_line("1.1.5 caret: factory prologue mismatch");
+        }
+        return;
+    }
+    __try {
+        ((Mc115CaretFn)ARM32_THUMB_FUNCTION(game_image + 0x00517AA0u))(&item_slot, &caret);
+        if (!item_slot) return;
+        ((Mc115EnqueueFn)ARM32_THUMB_FUNCTION(game_image + 0x00486278u))(handler, &item_slot);
+        if (!IsBadWritePtr(hid + 0x4c, sizeof(int))) *(int *)(hid + 0x4c) = caret;
+        if (logged < 8) {
+            ++logged;
+            wsprintfA(line, "1.1.5 caret -> %u", index);
+            log_line(line);
+        }
+    } __except (1) {
+        log_line("1.1.5 caret faulted");
+    }
+}
+
+static void mc115_edit_load(void)
+{
+    BYTE *hid = mc115_hid_controller();
+    const char *source = NULL;
+    unsigned length = 0;
+    unsigned capacity = 0;
+
+    mc115_edit_bytes = 0;
+    mc115_edit_caret = 0;
+    mc115_edit_anchor = 0;
+    if (hid && !IsBadReadPtr(hid + 0x5c, 0x18)) {
+        length = *(unsigned *)(hid + 0x6c);
+        capacity = *(unsigned *)(hid + 0x70);
+        if (length > 0 && length < MC115_EDIT_MAX && capacity >= length) {
+            if (capacity >= 16) {
+                source = *(const char **)(hid + 0x5c);
+                if (!source || IsBadReadPtr(source, length)) {
+                    source = NULL;
+                    length = 0;
+                }
+            } else {
+                source = (const char *)(hid + 0x5c);
+            }
+        } else {
+            length = 0;
+        }
+    }
+    if (source && length) {
+        memcpy(mc115_edit, source, length);
+        mc115_edit_bytes = length;
+        mc115_edit_caret = mc115_edit_units();
+        mc115_edit_anchor = mc115_edit_caret;
+    }
+    mc115_edit_ready = TRUE;
+    mc115_post_caret(mc115_edit_caret);
+}
+
+/* Chat focus is HID+0x40, the byte that keeps the caret blinking. The
+ * show-keyboard hook that sets text_input_active is the x86 command and does
+ * not install on this image, so the edit keys must follow +0x40. */
+static BOOL mc115_field_focused(void)
+{
+    BYTE *hid;
+    if (text_input_active) return TRUE;
+    hid = mc115_hid_controller();
+    return hid && !IsBadReadPtr(hid + 0x40, 1) && hid[0x40] != 0;
+}
+
+static BOOL mc115_edit_ensure(void)
+{
+    if (!mc115_field_focused()) {
+        mc115_edit_was_active = FALSE;
+        mc115_edit_ready = FALSE;
+        return FALSE;
+    }
+    if (!mc115_edit_was_active || !mc115_edit_ready) {
+        mc115_edit_was_active = TRUE;
+        mc115_edit_load();
+    }
+    return TRUE;
+}
+
+static void mc115_edit_set_caret(unsigned index, BOOL extend)
+{
+    unsigned units = mc115_edit_units();
+    if (index > units) index = units;
+    if (!extend) mc115_edit_anchor = index;
+    mc115_edit_caret = index;
+    mc115_post_caret(index);
+}
+
+static void mc115_edit_remove_units(unsigned start, unsigned count)
+{
+    unsigned end;
+    unsigned begin_byte;
+    unsigned end_byte;
+    unsigned step;
+    if (!count) return;
+    end = start + count;
+    begin_byte = mc115_byte_for_units(start);
+    end_byte = mc115_byte_for_units(end);
+    if (end_byte < begin_byte || end_byte > mc115_edit_bytes) return;
+    mc115_post_caret(end);
+    for (step = 0; step < count; ++step) mc115_post_text_key(0x08, TRUE);
+    memmove(mc115_edit + begin_byte, mc115_edit + end_byte, mc115_edit_bytes - end_byte);
+    mc115_edit_bytes -= end_byte - begin_byte;
+    mc115_edit_caret = start;
+    mc115_edit_anchor = start;
+    mc115_post_caret(start);
+}
+
+static void mc115_edit_delete_selection(void)
+{
+    unsigned start = mc115_edit_anchor;
+    unsigned end = mc115_edit_caret;
+    if (start == end) return;
+    if (start > end) {
+        unsigned swap = start;
+        start = end;
+        end = swap;
+    }
+    mc115_edit_remove_units(start, end - start);
+}
+
+static unsigned mc115_word_left(unsigned index)
+{
+    unsigned width = 1;
+    unsigned codepoint;
+    while (index > 0) {
+        codepoint = mc115_codepoint_before(index, &width);
+        if (!width || width > index) return 0;
+        if (mc115_word_char(codepoint)) break;
+        index -= width;
+    }
+    while (index > 0) {
+        codepoint = mc115_codepoint_before(index, &width);
+        if (!width || width > index) return 0;
+        if (!mc115_word_char(codepoint)) break;
+        index -= width;
+    }
+    return index;
+}
+
+static unsigned mc115_word_right(unsigned index)
+{
+    unsigned units = mc115_edit_units();
+    unsigned byte = mc115_byte_for_units(index);
+    while (index < units) {
+        unsigned codepoint = 0;
+        unsigned step = mc115_utf8_next(mc115_edit + byte, mc115_edit_bytes - byte, &codepoint);
+        if (!step || mc115_word_char(codepoint)) break;
+        byte += step;
+        index += codepoint >= 0x10000u ? 2u : 1u;
+    }
+    while (index < units) {
+        unsigned codepoint = 0;
+        unsigned step = mc115_utf8_next(mc115_edit + byte, mc115_edit_bytes - byte, &codepoint);
+        if (!step || !mc115_word_char(codepoint)) break;
+        byte += step;
+        index += codepoint >= 0x10000u ? 2u : 1u;
+    }
+    while (index < units) {
+        unsigned codepoint = 0;
+        unsigned step = mc115_utf8_next(mc115_edit + byte, mc115_edit_bytes - byte, &codepoint);
+        if (!step || mc115_word_char(codepoint)) break;
+        byte += step;
+        index += codepoint >= 0x10000u ? 2u : 1u;
+    }
+    return index;
+}
+
+static BOOL mc115_clipboard_copy_selection(void)
+{
+    unsigned start = mc115_edit_anchor;
+    unsigned end = mc115_edit_caret;
+    unsigned begin_byte;
+    unsigned end_byte;
+    wchar_t wide[MC115_EDIT_MAX];
+    int chars;
+    HANDLE memory;
+    wchar_t *locked;
+    if (start == end) return FALSE;
+    if (start > end) {
+        unsigned swap = start;
+        start = end;
+        end = swap;
+    }
+    begin_byte = mc115_byte_for_units(start);
+    end_byte = mc115_byte_for_units(end);
+    if (end_byte < begin_byte) return FALSE;
+    chars = MultiByteToWideChar(CP_UTF8, 0, mc115_edit + begin_byte,
+                                (int)(end_byte - begin_byte), wide, MC115_EDIT_MAX - 1);
+    if (chars <= 0) return FALSE;
+    wide[chars] = 0;
+    if (!OpenClipboard(game_window)) return FALSE;
+    EmptyClipboard();
+    memory = GlobalAlloc(0x0002u, (SIZE_T)(chars + 1) * sizeof(wchar_t));
+    locked = memory ? (wchar_t *)GlobalLock(memory) : NULL;
+    if (!locked) {
+        if (memory) GlobalFree(memory);
+        CloseClipboard();
+        return FALSE;
+    }
+    memcpy(locked, wide, (SIZE_T)(chars + 1) * sizeof(wchar_t));
+    GlobalUnlock(memory);
+    if (!SetClipboardData(WIN32CRAFT_CF_UNICODETEXT, memory)) GlobalFree(memory);
+    CloseClipboard();
+    return TRUE;
+}
+
+static void mc115_edit_insert_unit(UINT unit)
+{
+    char utf8[4];
+    unsigned length;
+    unsigned at;
+    unsigned codepoint = unit;
+    if (codepoint < 0x20 || codepoint > 0xffff) return;
+    if (codepoint <= 0x7f) {
+        utf8[0] = (char)codepoint;
+        length = 1;
+    } else if (codepoint <= 0x7ff) {
+        utf8[0] = (char)(0xc0 | (codepoint >> 6));
+        utf8[1] = (char)(0x80 | (codepoint & 0x3f));
+        length = 2;
+    } else {
+        utf8[0] = (char)(0xe0 | (codepoint >> 12));
+        utf8[1] = (char)(0x80 | ((codepoint >> 6) & 0x3f));
+        utf8[2] = (char)(0x80 | (codepoint & 0x3f));
+        length = 3;
+    }
+    if (mc115_edit_bytes + length >= MC115_EDIT_MAX) return;
+    at = mc115_byte_for_units(mc115_edit_caret);
+    memmove(mc115_edit + at + length, mc115_edit + at, mc115_edit_bytes - at);
+    memcpy(mc115_edit + at, utf8, length);
+    mc115_edit_bytes += length;
+    mc115_edit_caret += 1;
+    mc115_edit_anchor = mc115_edit_caret;
+    mc115_post_caret(mc115_edit_caret);
+}
+
+static void mc115_edit_before_char(void)
+{
+    if (!mc115_edit_ensure()) return;
+    mc115_edit_delete_selection();
+    mc115_post_caret(mc115_edit_caret);
+}
+
+static void mc115_edit_after_char(UINT unit)
+{
+    if (!mc115_edit_ready) return;
+    mc115_edit_insert_unit(unit);
+}
+
+static void mc115_edit_on_submit(void)
+{
+    if (!mc115_field_focused() && !mc115_edit_ready) return;
+    mc115_edit_bytes = 0;
+    mc115_edit_caret = 0;
+    mc115_edit_anchor = 0;
+    mc115_edit_ready = TRUE;
+    mc115_edit_was_active = TRUE;
+    mc115_post_caret(0);
+}
+
+static BOOL mc115_edit_paste(void)
+{
+    HANDLE memory;
+    const wchar_t *input;
+    UINT length = 0;
+    UINT index = 0;
+    BOOL any = FALSE;
+    if (!mc115_field_focused() || !OpenClipboard(game_window)) return FALSE;
+    memory = GetClipboardData(WIN32CRAFT_CF_UNICODETEXT);
+    input = memory ? (const wchar_t *)GlobalLock(memory) : NULL;
+    if (input) {
+        while (length < MC115_EDIT_MAX - 1 && input[length]) {
+            ++length;
+        }
+    }
+    if (memory && input) GlobalUnlock(memory);
+    CloseClipboard();
+    if (!input || !length) return FALSE;
+    if (!mc115_edit_ensure()) return FALSE;
+    mc115_edit_delete_selection();
+    mc115_post_caret(mc115_edit_caret);
+    if (!OpenClipboard(game_window)) return FALSE;
+    memory = GetClipboardData(WIN32CRAFT_CF_UNICODETEXT);
+    input = memory ? (const wchar_t *)GlobalLock(memory) : NULL;
+    if (input) {
+        while (index < length && input[index]) {
+            UINT unit = input[index++];
+            if (unit < 0x20) continue;
+            mc115_post_text_char(unit);
+            mc115_edit_insert_unit(unit);
+            any = TRUE;
+        }
+        GlobalUnlock(memory);
+    }
+    CloseClipboard();
+    return any;
+}
+
+extern SHORT WINAPI GetKeyState(int);
+
+static BOOL mc115_edit_command(BYTE key, BOOL pressed)
+{
+    BOOL extend;
+    BOOL word;
+    unsigned units;
+    unsigned width = 0;
+    BOOL editing = key == 0x25 || key == 0x27 || key == 0x26 || key == 0x28 ||
+        key == 0x24 || key == 0x23 || key == 0x2E || key == 0x08 ||
+        (text_ctrl_down && (key == 'A' || key == 'C' || key == 'X' || key == 'V'));
+    if (!mc115_field_focused() || !editing) return FALSE;
+    if (!pressed) {
+        win32_key_down[key] = 0;
+        return TRUE;
+    }
+    if (win32_key_down[key] && key != 0x08 && key != 0x25 && key != 0x27 && key != 0x2E)
+        return TRUE;
+    win32_key_down[key] = 1;
+    if (!mc115_edit_ensure()) return TRUE;
+    extend = (GetKeyState(0x10) & 0x8000) != 0;
+    word = text_ctrl_down;
+    units = mc115_edit_units();
+    if (key == 'A' && text_ctrl_down) {
+        /* The whole line becomes the selection. The caret moves to the start
+         * so the command is visible; the game draws a caret, not a highlight. */
+        mc115_edit_anchor = units;
+        mc115_edit_caret = 0;
+        mc115_post_caret(0);
+        log_line("1.1.5 edit: select all");
+        return TRUE;
+    }
+    if (key == 'C' && text_ctrl_down) {
+        unsigned saved_anchor = mc115_edit_anchor;
+        unsigned saved_caret = mc115_edit_caret;
+        if (saved_anchor == saved_caret) {
+            mc115_edit_anchor = 0;
+            mc115_edit_caret = units;
+        }
+        mc115_clipboard_copy_selection();
+        mc115_edit_anchor = saved_anchor;
+        mc115_edit_caret = saved_caret;
+        log_line("1.1.5 edit: copy");
+        return TRUE;
+    }
+    if (key == 'X' && text_ctrl_down) {
+        if (mc115_edit_anchor == mc115_edit_caret) {
+            mc115_edit_anchor = units;
+            mc115_edit_caret = 0;
+        }
+        if (mc115_clipboard_copy_selection()) mc115_edit_delete_selection();
+        log_line("1.1.5 edit: cut");
+        return TRUE;
+    }
+    if (key == 'V') return TRUE;
+    if (key == 0x08) {
+        if (mc115_edit_anchor != mc115_edit_caret) {
+            mc115_edit_delete_selection();
+            return TRUE;
+        }
+        if (word) {
+            unsigned start = mc115_word_left(mc115_edit_caret);
+            if (start < mc115_edit_caret)
+                mc115_edit_remove_units(start, mc115_edit_caret - start);
+            return TRUE;
+        }
+        if (!mc115_edit_caret) return TRUE;
+        mc115_codepoint_before(mc115_edit_caret, &width);
+        if (!width) return TRUE;
+        mc115_edit_remove_units(mc115_edit_caret - width, width);
+        return TRUE;
+    }
+    if (key == 0x2E) {
+        unsigned end;
+        if (mc115_edit_anchor != mc115_edit_caret) {
+            mc115_edit_delete_selection();
+            return TRUE;
+        }
+        end = word ? mc115_word_right(mc115_edit_caret) : mc115_edit_caret + 1;
+        if (end > units) end = units;
+        if (end > mc115_edit_caret)
+            mc115_edit_remove_units(mc115_edit_caret, end - mc115_edit_caret);
+        return TRUE;
+    }
+    if (key == 0x24 || key == 0x26)
+        mc115_edit_set_caret(word ? 0 : 0, extend);
+    else if (key == 0x23 || key == 0x28)
+        mc115_edit_set_caret(units, extend);
+    else if (key == 0x25)
+        mc115_edit_set_caret(word ? mc115_word_left(mc115_edit_caret)
+                                  : (mc115_edit_caret ? mc115_edit_caret - 1 : 0), extend);
+    else if (key == 0x27)
+        mc115_edit_set_caret(word ? mc115_word_right(mc115_edit_caret)
+                                  : mc115_edit_caret + 1, extend);
+    return TRUE;
 }
 #endif
 
@@ -21542,6 +22068,9 @@ static void handle_win32_key(WPARAM virtual_key, BOOL pressed)
     if (host_is_115) {
         if (virtual_key == 0 || virtual_key > 0xff) return;
         key = (BYTE)virtual_key;
+        /* While the chat field owns the caret, arrows and the Ctrl edit
+         * chords change that caret instead of being passed to the game. */
+        if (mc115_edit_command(key, pressed)) return;
         if (pressed) {
             /* Backspace is delivered as text by the KeyDown lambda, before the
              * game's own held-key filter. Windows autorepeat has to reach it
@@ -21600,7 +22129,14 @@ static void handle_win32_character(WPARAM value)
 #ifdef WIN32CRAFT_ARM32
     if (host_is_115) {
         if (unit == 0x0d || unit == 0x0a) {
+            mc115_edit_on_submit();
             mc115_submit_newline();
+            return;
+        }
+        if (unit >= 0x20 && mc115_field_focused()) {
+            mc115_edit_before_char();
+            mc115_post_text_char(unit);
+            mc115_edit_after_char(unit);
             return;
         }
         if (unit) mc115_post_text_char(unit);
@@ -23934,6 +24470,16 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
         }
         if (wparam == 0x11 || wparam == 0xa2 || wparam == 0xa3)
             text_ctrl_down = TRUE;
+#ifdef WIN32CRAFT_ARM32
+        if (host_is_115 && text_ctrl_down && wparam == 'V' &&
+            !((DWORD)lparam & (1u << 30)) && mc115_field_focused()) {
+            BOOL pasted = mc115_edit_paste();
+            legacy_clipboard_handled_key = wparam;
+            log_line(pasted ? "1.1.5 clipboard paste inserted at the caret"
+                            : "1.1.5 clipboard paste unavailable");
+            return 0;
+        }
+#endif
         if (!host_is_116 && text_input_active && text_ctrl_down &&
             wparam == 'V' && !((DWORD)lparam & (1u << 30))) {
             BOOL pasted = paste_clipboard_as_game_text();

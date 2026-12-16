@@ -3,20 +3,22 @@
 
 Extracts the APPX, drops AppxSignature.p7x, applies the host bootstrap
 (.d3imp import section, the CRT call at file 0x119690, the trampoline at
-file 0x11A350) and the coin-pack queue patch, then adds UnFetterWrapper.DLL,
-AutoModificator with config.json, the Open-Saves-Folder helper and the
-.UnFetterWrapper marker.
+file 0x11A350), then adds UnFetterWrapper.DLL, the Open-Saves-Folder helper
+and the .UnFetterWrapper marker.
 
 The executable is named UnFetterWrapper.HillClimbRacing.exe. The stock
 HillClimbRacing.WindowsPhone.exe is removed: .WindowsPhone is omitted and
-the name is not shortened to HCR. UnFetterWrapper.HillClimbRacing.exe.orig is
-the same exe after the bootstrap and before the coin patch, so
-AutoModificator can turn the coin switch off.
+the name is not shortened to HCR. The output folder uses the same full
+name, HillClimbRacing_1.27.0.32_ARM32_UnFetterWrapper. AutoModificator
+and the coin-pack switch are commented out below: the toggle worked
+poorly and is not in the release.
 
-arm32/bin ships the ARM32 extras the package needs on a machine that has
-no Visual Studio: Auto_Modificator_llvm_ARM32.exe and vcruntime140.dll
-(Win11 ARM64 has no ARM32 copy in SysArm32; without it the exe exits
-0xC000007B before the host log is written).
+arm32/bin ships the ARM32 files the package needs on a machine that has
+no Visual Studio: vcruntime140.dll (the host CRT; Win11 ARM64 has no
+ARM32 copy in SysArm32, and without it the exe exits 0xC000007B before
+the host log is written) and the three VC120 Phone runtimes the game and
+ANGLE import (msvcr120_app.dll, msvcp120_app.dll, vccorlib120_app.dll).
+Those three are not inside the game APPX.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ import shutil
 import zipfile
 from pathlib import Path
 
-import hcr_coins
+import hcr_coins  # coin switch and AutoModificator config; call sites are commented out
 from mcbe_package import remove_p7x_files
 from saves_folder import write_saves_helper
 
@@ -37,7 +39,9 @@ VCRUNTIME = BIN / "vcruntime140.dll"
 
 STOCK_EXE = "HillClimbRacing.WindowsPhone.exe"
 EXE_NAME = hcr_coins.EXE_NAME
+OUT_NAME = "HillClimbRacing_1.27.0.32_ARM32_UnFetterWrapper"
 MARKER_TEXT = "Hill Climb Racing"
+VC120 = ("msvcr120_app.dll", "msvcp120_app.dll", "vccorlib120_app.dll")
 DATA_SUBDIR = "Win32Craft\\HillClimbRacing"
 GAME_TITLE = "Hill Climb Racing"
 
@@ -75,6 +79,31 @@ BOOTSTRAP_TAIL = bytes.fromhex(
 )
 
 
+APPCONTAINER = 0x1000
+
+
+def clear_appcontainer(path: Path) -> None:
+    """Windows 10 ARM32 build 15035 refuses to map a PE that still has
+    IMAGE_DLLCHARACTERISTICS_APPCONTAINER into a desktop process and reports
+    0xc000a200 against the exe. Wine and Windows 11 ignore the bit."""
+    data = bytearray(path.read_bytes())
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return
+    e = int.from_bytes(data[0x3C:0x40], "little")
+    if e + 0x60 > len(data) or data[e:e + 4] != b"PE\0\0":
+        return
+    magic = int.from_bytes(data[e + 24:e + 26], "little")
+    if magic not in (0x10B, 0x20B):
+        return
+    off = e + 0x5E
+    flags = int.from_bytes(data[off:off + 2], "little")
+    if (flags & APPCONTAINER) == 0:
+        return
+    data[off:off + 2] = (flags & ~APPCONTAINER).to_bytes(2, "little")
+    path.write_bytes(data)
+    print("cleared APPCONTAINER on %s" % path.name)
+
+
 def apply_bootstrap(exe: bytearray) -> None:
     for offset, data in BOOTSTRAP_EDITS:
         exe[offset:offset + len(data)] = data
@@ -87,6 +116,8 @@ def apply_bootstrap(exe: bytearray) -> None:
 
 
 def build(appx: Path, out: Path, dll: Path, am: Path | None, runtime: Path | None, force: bool) -> None:
+    if out.name.upper().startswith("HCR"):
+        raise SystemExit("output folder must be named %s, not shortened to HCR (%s)" % (OUT_NAME, out.name))
     if out.exists():
         if not force:
             raise SystemExit("output already exists: %s (pass --force to replace it)" % out)
@@ -100,19 +131,28 @@ def build(appx: Path, out: Path, dll: Path, am: Path | None, runtime: Path | Non
     exe = bytearray(stock.read_bytes())
     stock.unlink()
     apply_bootstrap(exe)
-    original = bytearray(exe)
-    state = hcr_coins.apply_coins(exe)
+    # AutoModificator and the coin-pack switch. Left out of the release: the
+    # toggle worked poorly. Restore these lines to put that test tool back.
+    # original = bytearray(exe)
+    # state = hcr_coins.apply_coins(exe)
+    # (out / (EXE_NAME + ".orig")).write_bytes(original)
     (out / EXE_NAME).write_bytes(exe)
-    (out / (EXE_NAME + ".orig")).write_bytes(original)
-    print("exe %s (%s); bootstrap copy is %s.orig" % (EXE_NAME, state, EXE_NAME))
+    print("exe %s" % EXE_NAME)
     shutil.copy2(dll, out / "UnFetterWrapper.DLL")
-    if am is not None:
-        shutil.copy2(am, out / "Auto_Modificator_llvm_ARM32.exe")
-    hcr_coins.write_config(out / "config.json")
+    # if am is not None:
+    #     shutil.copy2(am, out / "Auto_Modificator_llvm_ARM32.exe")
+    # hcr_coins.write_config(out / "config.json")
+    del am
     if not VCRUNTIME.is_file():
         raise SystemExit("missing ARM32 vcruntime140.dll: %s" % VCRUNTIME)
     shutil.copy2(VCRUNTIME, out / VCRUNTIME.name)
     print("runtime %s" % VCRUNTIME.name)
+    for name in VC120:
+        source = BIN / name
+        if not source.is_file():
+            raise SystemExit("missing ARM32 %s: %s" % (name, source))
+        shutil.copy2(source, out / name)
+        print("runtime %s" % name)
     if runtime is not None:
         for path in sorted(runtime.iterdir()):
             if path.is_file() and path.suffix.lower() == ".dll" and not (out / path.name).exists():
@@ -130,12 +170,16 @@ def build(appx: Path, out: Path, dll: Path, am: Path | None, runtime: Path | Non
         b"start \"\" UnFetterWrapper.HillClimbRacing.exe\r\n"
     )
     print("launch run-fl91.bat")
+    for path in sorted(out.rglob("*")):
+        if path.is_file() and path.suffix.lower() in (".exe", ".dll"):
+            clear_appcontainer(path)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--appx", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=Path(OUT_NAME),
+                        help="output folder (default: %s, the full game name, not HCR)" % OUT_NAME)
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--am", type=Path, default=DEFAULT_AM if DEFAULT_AM.is_file() else None)
     parser.add_argument("--runtime-dir", type=Path)
@@ -145,8 +189,8 @@ def main() -> None:
         raise SystemExit("APPX not found: %s" % args.appx)
     if not args.dll.is_file():
         raise SystemExit("host DLL not found: %s" % args.dll)
-    if args.am is not None and not args.am.is_file():
-        raise SystemExit("AutoModificator not found: %s" % args.am)
+    # if args.am is not None and not args.am.is_file():
+    #     raise SystemExit("AutoModificator not found: %s" % args.am)
     build(args.appx, args.out, args.dll, args.am, args.runtime_dir, args.force)
 
 

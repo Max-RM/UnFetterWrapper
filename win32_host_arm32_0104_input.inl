@@ -138,12 +138,6 @@ typedef struct x104_input_state_t {
     const char * volatile pending_why;
     volatile LONG pending_release_mouse;
     unsigned dropped_events;
-    /* the event being delivered (read by the args / point / device / properties fakes) */
-    UINT32 cur_id;
-    int cur_device;
-    float cur_x, cur_y;
-    BYTE cur_left, cur_contact, cur_canceled;
-    ULONGLONG cur_timestamp;
     int cur_vk;
     x104_input_key_status_t cur_key;
     BYTE cur_visible;
@@ -261,7 +255,7 @@ static BOOL x104_input_any_pointer_down(void)
 }
 
 /* ======================================================================================================================
- * 3. event-args objects.  One reusable instance of each, never freed (deliveries are serialised on the UI thread).
+ * 3. Event args. Pointer events use retained snapshots, other args use singletons.
  *    The pointer the game receives MUST be the view of exactly the interface it calls (R10): pointer args -> IPointerEventArgs (views[0]).
  * ====================================================================================================================== */
 /* ---- ICoreWindowEventArgs (Handled), shared by pointer / key / visibility args: the flag lives in obj->user[1] ---- */
@@ -285,6 +279,22 @@ X104_VTBL(x104_input_vt_cwargs, ICoreWindowEventArgs) = {
 };
 
 /* ---- PointerPointProperties ---- */
+/* Cocos retains event args and reads CurrentPoint on its render thread. Each
+ * of the three interfaces can outlive Invoke independently. */
+typedef struct x104_pointer_event_t {
+    X104Object args, point, props;
+    struct x104_pointer_event_t *next;
+    UINT32 id;
+    int device;
+    float x, y;
+    BYTE left, contact, canceled;
+    ULONGLONG timestamp;
+} x104_pointer_event_t;
+
+static x104_pointer_event_t *x104_pointer_event(void *self)
+{
+    return (x104_pointer_event_t *)X104_OBJ(self)->user[0];
+}
 static volatile LONG x104_input_diag_device, x104_input_diag_position, x104_input_diag_id, x104_input_diag_contact, x104_input_diag_props;
 static volatile LONG x104_input_diag_left, x104_input_diag_primary, x104_input_diag_inrange, x104_input_diag_pressure;
 
@@ -292,7 +302,7 @@ static HRESULT X104_API x104_input_props_get_pressure(void *self, float *value)
 {
     (void)self;
     if (!value) return E_POINTER;
-    *value = x104_input_st.cur_contact ? 0.5f : 0.0f;
+    *value = x104_pointer_event(self)->contact ? 0.5f : 0.0f;
     X104_LOG_LIMITED(&x104_input_diag_pressure, 4, "X104 input diag: Properties.get_Pressure -> %.2f", *value);
     return S_OK;
 }
@@ -301,7 +311,7 @@ static HRESULT X104_API x104_input_props_get_left(void *self, BYTE *value)
 {
     (void)self;
     if (!value) return E_POINTER;
-    *value = x104_input_st.cur_left ? 1 : 0;
+    *value = x104_pointer_event(self)->left;
     X104_LOG_LIMITED(&x104_input_diag_left, 8, "X104 input diag: Properties.get_IsLeftButtonPressed -> %d", (int)*value);
     return S_OK;
 }
@@ -327,7 +337,7 @@ static HRESULT X104_API x104_input_props_get_canceled(void *self, BYTE *value)
 {
     (void)self;
     if (!value) return E_POINTER;
-    *value = x104_input_st.cur_canceled ? 1 : 0;
+    *value = x104_pointer_event(self)->canceled;
     return S_OK;
 }
 
@@ -346,7 +356,6 @@ X104_VTBL(x104_input_vt_props, IPointerPointProperties) = {
 };
 static const X104IfaceDesc x104_input_props_ifaces[] = { X104_IFACE(IPointerPointProperties, x104_input_vt_props) };
 X104_CLASS_DEF(x104_input_props_class, "PointerPointProperties", L"Windows.UI.Input.PointerPointProperties", x104_input_props_ifaces, X104_CLASS_AGILE, NULL);
-X104_SINGLETON(x104_input_get_props, x104_input_props_class, X104Object)
 
 /* ---- PointerDevice (three objects: user[0] = device type) ---- */
 static HRESULT X104_API x104_input_dev_get_type(void *self, int *value)
@@ -382,7 +391,7 @@ X104_CLASS_DEF(x104_input_device_class, "PointerDevice", L"Windows.Devices.Input
 /* ---- PointerPoint (reads the event being delivered) ---- */
 static HRESULT X104_API x104_input_pt_get_device(void *self, void **value)
 {
-    int device = x104_input_st.cur_device;
+    int device = x104_pointer_event(self)->device;
     (void)self;
     X104_LOG_LIMITED(&x104_input_diag_device, 6, "X104 input diag: PointerPoint.get_PointerDevice -> type %d", device);
     if (device < 0 || device > 2) device = X104_INPUT_DEV_TOUCH;
@@ -393,8 +402,8 @@ static HRESULT X104_API x104_input_pt_get_position(void *self, X104Point *value)
 {
     (void)self;
     if (!value) return E_POINTER;
-    value->X = x104_input_st.cur_x;
-    value->Y = x104_input_st.cur_y;
+    value->X = x104_pointer_event(self)->x;
+    value->Y = x104_pointer_event(self)->y;
     X104_LOG_LIMITED(&x104_input_diag_position, 12, "X104 input diag: PointerPoint.get_Position -> %d,%d", (int)value->X, (int)value->Y);
     return S_OK;
 }
@@ -403,7 +412,7 @@ static HRESULT X104_API x104_input_pt_get_id(void *self, UINT32 *value)
 {
     (void)self;
     if (!value) return E_POINTER;
-    *value = x104_input_st.cur_id;
+    *value = x104_pointer_event(self)->id;
     X104_LOG_LIMITED(&x104_input_diag_id, 8, "X104 input diag: PointerPoint.get_PointerId -> %lu", (unsigned long)*value);
     return S_OK;
 }
@@ -420,7 +429,7 @@ static HRESULT X104_API x104_input_pt_get_timestamp(void *self, ULONGLONG *value
 {
     (void)self;
     if (!value) return E_POINTER;
-    *value = x104_input_st.cur_timestamp;
+    *value = x104_pointer_event(self)->timestamp;
     return S_OK;
 }
 
@@ -428,7 +437,7 @@ static HRESULT X104_API x104_input_pt_get_in_contact(void *self, BYTE *value)
 {
     (void)self;
     if (!value) return E_POINTER;
-    *value = x104_input_st.cur_contact ? 1 : 0;
+    *value = x104_pointer_event(self)->contact;
     X104_LOG_LIMITED(&x104_input_diag_contact, 8, "X104 input diag: PointerPoint.get_IsInContact -> %d", (int)*value);
     return S_OK;
 }
@@ -437,7 +446,7 @@ static HRESULT X104_API x104_input_pt_get_properties(void *self, void **value)
 {
     (void)self;
     X104_LOG_LIMITED(&x104_input_diag_props, 6, "X104 input diag: PointerPoint.get_Properties");
-    return x104_return_iface(x104_input_get_props(), &X104_IID_IPointerPointProperties, value, "PointerPoint.get_Properties");
+    return x104_return_iface(&x104_pointer_event(self)->props, &X104_IID_IPointerPointProperties, value, "PointerPoint.get_Properties");
 }
 
 X104_VTBL(x104_input_vt_point, IPointerPoint) = {
@@ -453,13 +462,12 @@ X104_VTBL(x104_input_vt_point, IPointerPoint) = {
 };
 static const X104IfaceDesc x104_input_point_ifaces[] = { X104_IFACE(IPointerPoint, x104_input_vt_point) };
 X104_CLASS_DEF(x104_input_point_class, "PointerPoint", L"Windows.UI.Input.PointerPoint", x104_input_point_ifaces, X104_CLASS_AGILE, NULL);
-X104_SINGLETON(x104_input_get_point, x104_input_point_class, X104Object)
 
 /* ---- PointerEventArgs: views[0] = IPointerEventArgs (the game calls get_CurrentPoint straight on the pointer it receives), + ICoreWindowEventArgs ---- */
 static HRESULT X104_API x104_input_pargs_get_current_point(void *self, void **value)
 {
     (void)self;
-    return x104_return_iface(x104_input_get_point(), &X104_IID_IPointerPoint, value, "PointerEventArgs.get_CurrentPoint");
+    return x104_return_iface(&x104_pointer_event(self)->point, &X104_IID_IPointerPoint, value, "PointerEventArgs.get_CurrentPoint");
 }
 
 static HRESULT X104_API x104_input_pargs_get_modifiers(void *self, int *value)
@@ -477,7 +485,30 @@ X104_VTBL(x104_input_vt_pargs, IPointerEventArgs) = {
 };
 static const X104IfaceDesc x104_input_pargs_ifaces[] = { X104_IFACE(IPointerEventArgs, x104_input_vt_pargs), X104_IFACE(ICoreWindowEventArgs, x104_input_vt_cwargs) };
 X104_CLASS_DEF(x104_input_pargs_class, "PointerEventArgs", L"Windows.UI.Core.PointerEventArgs", x104_input_pargs_ifaces, X104_CLASS_AGILE, NULL);
-X104_SINGLETON(x104_input_get_pointer_args, x104_input_pargs_class, X104Object)
+/* UI thread only. The host keeps one reference to each object. Check in
+ * parent-to-child order so a retained parent cannot expose a recycled child. */
+static x104_pointer_event_t *x104_pointer_event_acquire(void)
+{
+    static x104_pointer_event_t *pool;
+    x104_pointer_event_t *event;
+    for (event = pool; event; event = event->next) {
+        if (__atomic_load_n(&event->args.refs, __ATOMIC_ACQUIRE) == 1 &&
+            __atomic_load_n(&event->point.refs, __ATOMIC_ACQUIRE) == 1 &&
+            __atomic_load_n(&event->props.refs, __ATOMIC_ACQUIRE) == 1) break;
+    }
+    if (!event) {
+        event = (x104_pointer_event_t *)x104_object_new(&x104_input_pargs_class, sizeof(*event));
+        if (!event) return NULL;
+        x104_object_init(&event->point, &x104_input_point_class);
+        x104_object_init(&event->props, &x104_input_props_class);
+        event->args.user[0] = event->point.user[0] = event->props.user[0] = event;
+        event->next = pool;
+        pool = event;
+    }
+    x104_addref(&event->args.views[0]); /* protect nested dispatch */
+    event->args.user[1] = NULL;
+    return event;
+}
 
 /* ---- KeyEventArgs: views[0] = IKeyEventArgs (get_VirtualKey / get_KeyStatus are called straight on the pointer) ---- */
 static HRESULT X104_API x104_input_kargs_get_vk(void *self, int *value)
@@ -1403,11 +1434,10 @@ static void x104_inputpane_raise(BOOL showing)
 /* ======================================================================================================================
  * 8. pointer delivery: Pressed / Moved / Released to the CoreWindow lists AND every independent input source (UI thread)
  * ====================================================================================================================== */
-static unsigned x104_input_dispatch_pointer(int kind)
+static unsigned x104_input_dispatch_pointer(int kind, void *args)
 {
     unsigned total = 0;
     LONG count, index;
-    void *args = &x104_input_get_pointer_args()->views[0];
     total += x104_event_invoke_guarded(&x104_input_st.cw_ptr[kind], &x104_input_get_core_window()->views[0], args);
     count = __atomic_load_n(&x104_input_st.source_count, __ATOMIC_ACQUIRE);
     for (index = 0; index < count && index < X104_INPUT_MAX_SOURCES; ++index) {
@@ -1417,11 +1447,8 @@ static unsigned x104_input_dispatch_pointer(int kind)
     return total;
 }
 
-/* HCR handles one touch out of a began/ended set. Two fingers in the same UI pass (both pedals, or both
- * lifts) therefore move only one pedal. The first edge of a pass is delivered immediately. Each later
- * touch press or release waits until the pass after next, so the game has consumed the previous one. Asking Windows
- * from the tick and releasing there deadlocks pause / restart: the music thread keeps running and the
- * UI thread never returns to the menu. */
+/* Preserve legacy touch pacing for other profiles. HCR can consume multiple
+ * snapshots in one pass and must not let a release overtake a queued press. */
 #define X104_TOUCH_HOLD_MAX 8
 
 typedef struct x104_touch_hold_t {
@@ -1450,7 +1477,9 @@ static int x104_touch_press_waiting(UINT32 id)
 
 static unsigned x104_input_raise_pointer(int kind, const x104_input_pointer_t *pointer, BOOL left, BOOL contact, BOOL canceled)
 {
-    if (!x104_touch_hold_direct && pointer->device == X104_INPUT_DEV_TOUCH &&
+    x104_pointer_event_t *event;
+    unsigned handlers;
+    if (!x104_feat(X104_FEAT_KEYBOARD_PAD) && !x104_touch_hold_direct && pointer->device == X104_INPUT_DEV_TOUCH &&
         (kind == X104_INPUT_EV_PRESSED || kind == X104_INPUT_EV_RELEASED)) {
         if (x104_touch_edge_sent && x104_touch_hold_count < X104_TOUCH_HOLD_MAX) {
             x104_touch_hold_t *item = &x104_touch_hold[x104_touch_hold_count++];
@@ -1468,17 +1497,20 @@ static unsigned x104_input_raise_pointer(int kind, const x104_input_pointer_t *p
         }
         x104_touch_edge_sent = 1;
     }
-    x104_input_st.cur_id = pointer->id;
-    x104_input_st.cur_device = pointer->device;
-    x104_input_st.cur_x = (float)pointer->x;
-    x104_input_st.cur_y = (float)pointer->y;
-    x104_panel_map_pointer(&x104_input_st.cur_x, &x104_input_st.cur_y);
-    x104_input_st.cur_left = left ? 1 : 0;
-    x104_input_st.cur_contact = contact ? 1 : 0;
-    x104_input_st.cur_canceled = canceled ? 1 : 0;
-    x104_input_st.cur_timestamp = x104_input_timestamp_us();
-    X104_OBJ(&x104_input_get_pointer_args()->views[0])->user[1] = NULL;           /* Handled = false */
-    return x104_input_dispatch_pointer(kind);
+    event = x104_pointer_event_acquire();
+    if (!event) return 0;
+    event->id = pointer->id;
+    event->device = pointer->device;
+    event->x = (float)pointer->x;
+    event->y = (float)pointer->y;
+    x104_panel_map_pointer(&event->x, &event->y);
+    event->left = !!left;
+    event->contact = !!contact;
+    event->canceled = !!canceled;
+    event->timestamp = x104_input_timestamp_us();
+    handlers = x104_input_dispatch_pointer(kind, &event->args.views[0]);
+    x104_release(&event->args.views[0]);
+    return handlers;
 }
 
 /* Deliver the touches that have waited out their passes. A queued press uses the finger's current
@@ -2321,7 +2353,7 @@ static BOOL x104_input_init(HWND window)
     }
     /* force the lazily created singletons now so a failure shows up at init, not in the middle of a pointer event */
     if (!x104_input_get_core_window() || !x104_input_get_cwstatic() || !x104_input_get_cursorfactory() || !x104_input_get_panestatics() || !x104_input_get_pane() ||
-        !x104_input_get_pane_args() || !x104_input_get_pointer_args() || !x104_input_get_point() || !x104_input_get_props() || !x104_input_get_key_args() ||
+        !x104_input_get_pane_args() || !x104_input_get_key_args() ||
         !x104_input_get_vis_args() || !x104_input_get_text_args()) {
         x104_logf("X104 input: ERROR init: out of memory creating the input objects");
         return FALSE;

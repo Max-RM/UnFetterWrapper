@@ -307,6 +307,7 @@ typedef struct x104_panel_tr_t {
     void *vs, *layout, *vb0, *ib, *vscb0, *pscb0;
     void *vscb[4], *pscb[4];
     UINT vstride, voffset, ibfmt, iboffset;
+    BOOL ib_u32;                         /* IASetIndexBuffer was R32_UINT, rewritten to R16_UINT; the bytes stay 32-bit until the draw repacks them */
     void *vb_caller, *ib_caller;
     BYTE bl_en, bl_src, bl_dst, bl_mask, ds_en, ds_wr, ds_fn, ds_st, rs_cull, rs_sc;
     short vp_w, vp_h, sc_w, sc_h;
@@ -491,11 +492,129 @@ static void x104_panel_tr_record(BYTE kind, UINT count, UINT start, INT base, vo
     d->vb_caller = t->vb_caller; d->ib_caller = t->ib_caller; d->draw_caller = caller;
 }
 
+/* ANGLE filled this buffer with 32-bit indices.  A 9_1 device can only fetch 16-bit ones, so copy this draw's range and issue it from a packed buffer. */
+static BOOL x104_panel_emit_u16(void *context, UINT count, UINT start, INT base, UINT instances, UINT start_instance, BOOL instanced)
+{
+    static void *staging, *packed, *owner;
+    static UINT staging_cap, packed_cap;
+    static USHORT *words;
+    static UINT word_cap;
+    static volatile LONG logged, failed_log;
+    x104_panel_tr_t *t = &x104_panel_tr;
+    x104_panel_tr_fn_ib bind;
+    x104_panel_tr_fn_map map;
+    void *device = NULL;
+    struct { UINT ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride; } desc;
+    struct { UINT left, top, front, right, bottom, back; } box;
+    struct { void *data; UINT row, depth; } mapped;
+    UINT byte_at, need, i, wider;
+    HRESULT hr;
+    X104Seh seh;
+    if (!t->ib_u32 || !t->ib || count == 0 || count > 262144u) return FALSE;
+    byte_at = t->iboffset + start * 4u;
+    if (byte_at < t->iboffset) return FALSE;
+    bind = (x104_panel_tr_fn_ib)x104_panel_tr_orig(context, 19);
+    map = (x104_panel_tr_fn_map)x104_panel_tr_orig(context, 14);
+    if (!bind || !map) return FALSE;
+    memset(&seh, 0, sizeof(seh));
+    __try {
+        X104_VFN(context, 3, void (X104_API *)(void *, void **))(context, &device);
+        if (!device) return FALSE;
+        if (owner != device) {
+            if (staging) X104_VFN(staging, 2, ULONG (X104_API *)(void *))(staging);
+            if (packed) X104_VFN(packed, 2, ULONG (X104_API *)(void *))(packed);
+            staging = NULL; packed = NULL; staging_cap = 0; packed_cap = 0; owner = device;
+        }
+        memset(&desc, 0, sizeof(desc));
+        X104_VFN(t->ib, 10, void (X104_API *)(void *, void *))(t->ib, &desc);
+        if (desc.ByteWidth < 4u || desc.ByteWidth > 0x4000000u || byte_at > desc.ByteWidth || count > (desc.ByteWidth - byte_at) / 4u) {
+            X104_VFN(device, 2, ULONG (X104_API *)(void *))(device);
+            return FALSE;
+        }
+        need = count * 4u;
+        if (!staging || staging_cap < need) {
+            if (staging) X104_VFN(staging, 2, ULONG (X104_API *)(void *))(staging);
+            staging = NULL; staging_cap = 0;
+            memset(&desc, 0, sizeof(desc));
+            desc.ByteWidth = need < 4096u ? 4096u : need;
+            desc.Usage = 3u;                                             /* D3D11_USAGE_STAGING */
+            desc.CPUAccessFlags = 0x20000u;                              /* D3D11_CPU_ACCESS_READ */
+            hr = X104_VFN(device, 3, HRESULT (X104_API *)(void *, const void *, const void *, void **))(device, &desc, NULL, &staging);
+            if (FAILED(hr) || !staging) { X104_VFN(device, 2, ULONG (X104_API *)(void *))(device); return FALSE; }
+            staging_cap = desc.ByteWidth;
+        }
+        if (!packed || packed_cap < count * 2u) {
+            if (packed) X104_VFN(packed, 2, ULONG (X104_API *)(void *))(packed);
+            packed = NULL; packed_cap = 0;
+            memset(&desc, 0, sizeof(desc));
+            desc.ByteWidth = count * 2u < 4096u ? 4096u : count * 2u;
+            desc.ByteWidth = (desc.ByteWidth + 3u) & ~3u;
+            desc.Usage = 2u;                                             /* D3D11_USAGE_DYNAMIC */
+            desc.BindFlags = 2u;                                         /* D3D11_BIND_INDEX_BUFFER */
+            desc.CPUAccessFlags = 0x10000u;                              /* D3D11_CPU_ACCESS_WRITE */
+            hr = X104_VFN(device, 3, HRESULT (X104_API *)(void *, const void *, const void *, void **))(device, &desc, NULL, &packed);
+            if (FAILED(hr) || !packed) { X104_VFN(device, 2, ULONG (X104_API *)(void *))(device); return FALSE; }
+            packed_cap = desc.ByteWidth;
+        }
+        if (!words || word_cap < count) {
+            USHORT *grown = (USHORT *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)count * sizeof(USHORT));
+            if (!grown) { X104_VFN(device, 2, ULONG (X104_API *)(void *))(device); return FALSE; }
+            if (words) HeapFree(GetProcessHeap(), 0, words);
+            words = grown; word_cap = count;
+        }
+        box.left = byte_at; box.top = 0; box.front = 0; box.right = byte_at + need; box.bottom = 1; box.back = 1;
+        bind(context, NULL, 57u, 0);                                     /* the source must not stay bound across the copy */
+        X104_VFN(context, 46, void (X104_API *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const void *))(context, staging, 0, 0, 0, 0, t->ib, 0, &box);
+        memset(&mapped, 0, sizeof(mapped));
+        hr = map(context, staging, 0, 1u /* D3D11_MAP_READ */, 0, &mapped);
+        if (FAILED(hr) || !mapped.data) {
+            bind(context, t->ib, 57u, t->iboffset);
+            X104_VFN(device, 2, ULONG (X104_API *)(void *))(device);
+            X104_LOG_LIMITED(&failed_log, 8, "X104 panel: u32 index copy Map(staging) hr=0x%08lx count=%u offset=%u", (unsigned long)hr, count, byte_at);
+            return FALSE;
+        }
+        wider = 0;
+        for (i = 0; i < count; ++i) {
+            UINT value = ((const UINT *)mapped.data)[i];
+            if (value > 65534u) { value = 65534u; ++wider; }
+            words[i] = (USHORT)value;
+        }
+        X104_VFN(context, 15, void (X104_API *)(void *, void *, UINT))(context, staging, 0);
+        memset(&mapped, 0, sizeof(mapped));
+        hr = map(context, packed, 0, 4u /* D3D11_MAP_WRITE_DISCARD */, 0, &mapped);
+        if (FAILED(hr) || !mapped.data) {
+            bind(context, t->ib, 57u, t->iboffset);
+            X104_VFN(device, 2, ULONG (X104_API *)(void *))(device);
+            return FALSE;
+        }
+        memcpy(mapped.data, words, count * sizeof(USHORT));
+        X104_VFN(context, 15, void (X104_API *)(void *, void *, UINT))(context, packed, 0);
+        bind(context, packed, 57u, 0);
+        if (instanced) {
+            x104_panel_tr_fn_dii draw = (x104_panel_tr_fn_dii)x104_panel_tr_orig(context, 20);
+            if (draw) draw(context, count, instances, 0, base, start_instance);
+        } else {
+            x104_panel_tr_fn_di draw = (x104_panel_tr_fn_di)x104_panel_tr_orig(context, 12);
+            if (draw) draw(context, count, 0, base);
+        }
+        bind(context, t->ib, 57u, t->iboffset);
+        if ((LONG)__sync_add_and_fetch(&logged, 1) <= 6)
+            x104_logf("X104 panel: index u32->u16 draw count=%u byte=%u base=%d first=%u wider=%u", count, byte_at, (int)base, (unsigned)words[0], wider);
+        X104_VFN(device, 2, ULONG (X104_API *)(void *))(device);
+        return TRUE;
+    } __except (x104_seh_filter((EXCEPTION_POINTERS *)_exception_info(), &seh)) {
+        if (bind && t->ib) bind(context, t->ib, 57u, t->iboffset);
+        X104_LOG_LIMITED(&failed_log, 8, "X104 panel: u32 index narrow faulted at %p", seh.address);
+        return FALSE;
+    }
+}
+
 static void X104_API x104_panel_tr_draw_indexed(void *self, UINT count, UINT start, INT base)
 {
     x104_panel_tr_fn_di original = (x104_panel_tr_fn_di)x104_panel_tr_orig(self, 12);
     x104_panel_tr_fix_stride(self);
     x104_panel_tr_record('I', count, start, base, __builtin_return_address(0));
+    if (x104_panel_emit_u16(self, count, start, base, 1, 0, FALSE)) return;
     if (original) original(self, count, start, base);
 }
 
@@ -568,12 +687,15 @@ static void X104_API x104_panel_tr_set_ib(void *self, void *buffer, UINT format,
     x104_panel_tr.ib = buffer;
     x104_panel_tr.ibfmt = format;
     x104_panel_tr.iboffset = offset;
+    x104_panel_tr.ib_u32 = FALSE;
     x104_panel_tr.ib_caller = __builtin_return_address(0);
-    /* R32_UINT (42) is refused by a 9_1 device and is the call that removes the Tegra.  ANGLE emits it only while it still believes the level is 9_3. */
+    /* R32_UINT (42) is refused by a 9_1 device and is the call that removes the Tegra.  ANGLE emits it only while it still believes the level is 9_3.
+     * The format is reported as R16_UINT here; the draw repacks the 32-bit values, because reading them as 16-bit pairs collapses every triangle. */
     if (format == 42u && (x104_panel_state.actual_level == 0x9100u || x104_panel_state.actual_level == 0x9200u)) {
         static volatile LONG logged;
         format = 57u; /* R16_UINT */
         x104_panel_tr.ibfmt = format;
+        x104_panel_tr.ib_u32 = TRUE;
         if ((LONG)__sync_add_and_fetch(&logged, 1) <= 8)
             x104_logf("X104 panel: IASetIndexBuffer R32_UINT -> R16_UINT on the 9_1 device (buffer=%p offset=%u)", buffer, offset);
     }
@@ -609,6 +731,7 @@ static void X104_API x104_panel_tr_draw_indexed_instanced(void *self, UINT index
     x104_panel_tr_fn_dii original = (x104_panel_tr_fn_dii)x104_panel_tr_orig(self, 20);
     x104_panel_tr_fix_stride(self);
     x104_panel_tr_record('J', index_count, start, base, __builtin_return_address(0));
+    if (x104_panel_emit_u16(self, index_count, start, base, instances, start_instance, TRUE)) return;
     if (original) original(self, index_count, instances, start, base, start_instance);
 }
 
@@ -3235,6 +3358,76 @@ static const char *x104_panel_compile_target(const char *target, char *storage, 
     return target;
 }
 
+/* A 9_1 device rejects a DXBC that has SHDR and no Aon9 chunk (CreateVertexShader E_INVALIDARG). ANGLE's HLSL is the only copy of that text. */
+static BOOL x104_panel_blob_has_aon9(void *blob)
+{
+    BYTE *bytes;
+    SIZE_T length, index;
+    if (!blob || IsBadReadPtr(blob, sizeof(void *))) return FALSE;
+    bytes = (BYTE *)X104_VFN(blob, 3, void *(X104_API *)(void *))(blob);
+    length = X104_VFN(blob, 4, SIZE_T (X104_API *)(void *))(blob);
+    if (!bytes || length < 8 || length > 0x200000u || IsBadReadPtr(bytes, length)) return FALSE;
+    for (index = 0; index + 4 <= length; ++index) {
+        if (bytes[index] == 'A' && bytes[index + 1] == 'o' && bytes[index + 2] == 'n' && bytes[index + 3] == '9') return TRUE;
+    }
+    return FALSE;
+}
+
+static void x104_panel_capture_path(wchar_t *out, UINT cap, const char *name)
+{
+    UINT i = 0;
+    const wchar_t *root = x104.game_root;
+    if (root) {
+        while (root[i] && i + 1 < cap) { out[i] = root[i]; ++i; }
+        if (i && out[i - 1] != L'\\' && i + 1 < cap) out[i++] = L'\\';
+    }
+    while (*name && i + 1 < cap) out[i++] = (wchar_t)(unsigned char)*name++;
+    out[i] = 0;
+}
+
+/* The 1 MiB log drops these lines. The capture file stays next to the exe. */
+static void x104_panel_note_hlsl(void *blob, const void *source, SIZE_T source_size, const char *target, const char *entry)
+{
+    static volatile LONG noted;
+    LONG index;
+    BOOL aon9;
+    char line[256];
+    char name[32];
+    wchar_t path[MAX_PATH];
+    HANDLE file;
+    DWORD written = 0;
+    SIZE_T length;
+    aon9 = x104_panel_blob_has_aon9(blob);
+    index = __sync_add_and_fetch(&noted, 1) - 1;
+    if (index < 80) {
+        wsprintfA(line, "#%ld aon9=%d bytes=%lu target=%s entry=%.24s\r\n", index, aon9 ? 1 : 0,
+                  blob ? (unsigned long)X104_VFN(blob, 4, SIZE_T (X104_API *)(void *))(blob) : 0ul,
+                  target ? target : "?", entry ? entry : "?");
+        x104_panel_capture_path(path, MAX_PATH, "hlsl-capture.txt");
+        file = CreateFileW(path, 0x4u /* FILE_APPEND_DATA */, FILE_SHARE_READ, NULL, 4 /* OPEN_ALWAYS */, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            WriteFile(file, line, (DWORD)lstrlenA(line), &written, NULL);
+            CloseHandle(file);
+        }
+    }
+    if (aon9 || index >= 24 || !source) return;
+    if (source_size == 0 || source_size > 0x40000u) {
+        length = 0;
+        while (((const char *)source)[length] && length < 0x40000u) ++length;
+    } else {
+        length = source_size;
+    }
+    if (!length || IsBadReadPtr(source, length > 64 ? 64 : length)) return;
+    wsprintfA(name, "hlsl-noaon9-%02ld.hlsl", index);
+    x104_panel_capture_path(path, MAX_PATH, name);
+    file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return;
+    wsprintfA(line, "// target %s entry %.32s bytes %lu\r\n", target ? target : "?", entry ? entry : "?", (unsigned long)length);
+    WriteFile(file, line, (DWORD)lstrlenA(line), &written, NULL);
+    WriteFile(file, source, (DWORD)length, &written, NULL);
+    CloseHandle(file);
+}
+
 static HRESULT X104_API x104_panel_d3d_compile(const void *source, SIZE_T source_size, const char *source_name, const void *defines, void *include_handler,
                                               const char *entry, const char *target, UINT flags1, UINT flags2, void **code, void **errors)
 {
@@ -3245,6 +3438,8 @@ static HRESULT X104_API x104_panel_d3d_compile(const void *source, SIZE_T source
     if (!x104_panel_orig_compile) return E_FAIL;
     use = x104_panel_compile_target(target, rewritten, sizeof(rewritten));
     hr = x104_panel_orig_compile(source, source_size, source_name, defines, include_handler, entry, use, flags1, flags2, code, errors);
+    if (SUCCEEDED(hr) && x104_panel_fl91() && code && *code)
+        x104_panel_note_hlsl(*code, source, source_size, use, entry);
     if ((LONG)__sync_add_and_fetch(&seen, 1) <= 12)
         x104_logf("X104 panel: D3DCompile #%ld target '%s' -> '%s' hr=0x%08lx entry=%.32s", (long)seen, target ? target : "(null)", use ? use : "(null)",
                   (unsigned long)hr, entry ? entry : "(null)");
