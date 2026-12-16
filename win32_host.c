@@ -183,6 +183,10 @@
 #define IMAGE_SIZE_128_ARM_PATCHED           0x01731000
 #define IMAGE_SIZE_128_ARM_STOCK             0x01730000
 #define IMAGE_SIZE_128_ARM_FALLBACK_SECTION  0x01732000
+/* ARM32 1.1.5 exe after tools/1.1.5-arm32-patcher.py: .d3imp at RVA 0x0134A000, SizeOfImage 0x0134B000.
+ * The stock image is 0x0134A000 (seven sections, no .d3imp). */
+#define IMAGE_SIZE_115_ARM_PATCHED           0x0134B000
+#define IMAGE_SIZE_115_ARM_STOCK             0x0134A000
 #endif
 #define IMAGE_SIZE_01510_PATCHED             0x00d2e000
 #define IMAGE_SIZE_0132_PATCHED              0x008cc000
@@ -1017,16 +1021,15 @@ static void call_game_resize(
  */
 #define ARM32_THUMB_FUNCTION(function) ((void *)((ULONG_PTR)(function) | 1u))
 
-/* 1.1.5 AppMainXaml: not part of the 1.2.8 ARM path */
+/* facts mc115: factory 0x7BBDC is AAPCS. r0=result, r1=StartupCtx*, r2/r3/stack=void** holders. */
 static void *call_game_create_app_main_xaml(
     GameCreateAppMainXamlFn function,
     void **result, void *startup_context,
     void **core_window, void **xaml_panel, void **pointer_source)
 {
-    (void)function; (void)result; (void)startup_context;
-    (void)core_window; (void)xaml_panel; (void)pointer_source;
-    log_line("ARM32: call_game_create_app_main_xaml is not available (1.1.5 path)");
-    return NULL;
+    typedef void *(*AppMainXamlFactoryFn)(void **, void *, void **, void **, void **);
+    return ((AppMainXamlFactoryFn)ARM32_THUMB_FUNCTION(function))(
+        result, startup_context, core_window, xaml_panel, pointer_source);
 }
 
 /* facts appmain.create_app_main: AppMain** f(AppMain** result (r0), StartupCtx* (r1), CoreWindow** holder (r2))
@@ -1360,6 +1363,7 @@ static void *core_window_character_handler_116;
 static void *core_window_key_down_handler_116;
 static void *core_window_key_up_handler_116;
 static void *core_window_size_handler_116;
+static void *mc115_mouse_moved_handler;
 static void *mouse_moved_handlers_116[32];
 static unsigned mouse_moved_handler_count_116;
 static HRESULT WINAPI core_pointer_add_moved_116(void *, void *, LONGLONG *);
@@ -3410,6 +3414,9 @@ static void **arm32_iat_find_cell(BYTE *image, BOOL delay, const char *function_
     return NULL;
 }
 
+/* Defined with the bootstrap. A 1.1.5 image must not be patched at a 1.2.8 fact RVA. */
+static BOOL arm32_image_is_115;
+
 /* IAT cell of `function_name`: the live import table wins over the fact RVA (a disagreement is logged). */
 static void **arm32_iat_resolve_cell(BYTE *image, BOOL delay, const char *function_name, DWORD fact_rva)
 {
@@ -3418,8 +3425,12 @@ static void **arm32_iat_resolve_cell(BYTE *image, BOOL delay, const char *functi
     char line[256];
 
     if (!by_name) {
-        wsprintfA(line, "ARM32 import %.80s not found by name in the %s import directory; using fact rva %08lx",
-                  function_name, delay ? "delay" : "normal", (unsigned long)fact_rva);
+        wsprintfA(line, "ARM32 import %.80s not found by name in the %s import directory%s",
+                  function_name, delay ? "delay" : "normal",
+                  arm32_image_is_115 ? " - not patched (1.1.5 fact rva belongs to 1.2.8)" : "");
+        log_line(line);
+        if (arm32_image_is_115) return NULL;
+        wsprintfA(line, "ARM32 import %.80s: using fact rva %08lx", function_name, (unsigned long)fact_rva);
         log_line(line);
         return by_fact;
     }
@@ -6351,8 +6362,18 @@ static HRESULT WINAPI core_window_pointer_cursor_get_116(void *object, void **re
 
 static HRESULT WINAPI core_window_pointer_cursor_put_116(FakeInspectable *object, void *value)
 {
-    char line[96];
+    char line[120];
     (void)object;
+    if (host_is_115) {
+        /* NULL is the gameplay look cursor. A real CoreCursor returns the menu pointer. */
+        host_relative_requested = (value == NULL);
+        initial_menu_cursor_guard = FALSE;
+        mouse_clip_dirty = TRUE;
+        wsprintfA(line, "1.1.5 CoreWindow.PointerCursor %s",
+                  value ? "shown" : "hidden (look)");
+        log_line(line);
+        return S_OK;
+    }
     wsprintfA(line, "CoreWindow.PointerCursor put %p ignored", value);
     log_line(line);
     return S_OK;
@@ -6361,12 +6382,23 @@ static HRESULT WINAPI core_window_pointer_cursor_put_116(FakeInspectable *object
 static HRESULT WINAPI core_window_release_pointer_capture_116(FakeInspectable *object)
 {
     (void)object;
+    if (host_is_115) {
+        host_relative_requested = FALSE;
+        mouse_clip_dirty = TRUE;
+        log_line("1.1.5 CoreWindow.ReleasePointerCapture");
+    }
     return S_OK;
 }
 
 static HRESULT WINAPI core_window_set_pointer_capture_116(FakeInspectable *object)
 {
     (void)object;
+    if (host_is_115) {
+        host_relative_requested = TRUE;
+        initial_menu_cursor_guard = FALSE;
+        mouse_clip_dirty = TRUE;
+        log_line("1.1.5 CoreWindow.SetPointerCapture");
+    }
     return S_OK;
 }
 
@@ -6651,13 +6683,15 @@ static HRESULT WINAPI fake_mouse_device_add_moved(
     (void)object;
     if (!token) return E_POINTER;
     *token = 1;
-    if (host_is_116 && object == &mouse_device) {
+    if (object == &mouse_device && (host_is_116 || host_is_115)) {
         void **vtable = handler ? *(void ***)handler : NULL;
-        if (mouse_moved_handler_count_116 < ARRAYSIZE(mouse_moved_handlers_116))
+        if (host_is_116 && mouse_moved_handler_count_116 < ARRAYSIZE(mouse_moved_handlers_116))
             mouse_moved_handlers_116[mouse_moved_handler_count_116++] = handler;
+        if (host_is_115) mc115_mouse_moved_handler = handler;
         if (vtable && vtable[1])
             ((ULONG (WINAPI *)(void *))vtable[1])(handler);
-        log_pointer("1.16 MouseDevice.MouseMoved handler", handler);
+        log_pointer(host_is_115 ? "1.1.5 MouseDevice.MouseMoved handler"
+                                : "1.16 MouseDevice.MouseMoved handler", handler);
     }
     return S_OK;
 }
@@ -6831,6 +6865,36 @@ static const void *mouse_device_vtable[8] = {
     fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
     fake_mouse_device_add_moved, fake_mouse_device_remove_moved
 };
+
+/* Leaving look mode creates a CoreCursor.  Wine has no factory for it, and the
+ * C++/CX throw aborted the release.  A dummy cursor is enough: put_PointerCursor
+ * only cares that the pointer is non-NULL. */
+static const void *core_cursor_vtable[] = {
+    fake_query_interface, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level
+};
+
+static FakeInspectable core_cursor = { core_cursor_vtable, 1, 0 };
+
+static HRESULT WINAPI core_cursor_create(void *self, INT type, UINT id, void **result)
+{
+    (void)self;
+    (void)type;
+    (void)id;
+    if (!result) return E_POINTER;
+    *result = &core_cursor;
+    fake_add_ref(&core_cursor);
+    log_line("1.1.5 CoreCursor created");
+    return S_OK;
+}
+
+static const void *core_cursor_factory_vtable[] = {
+    fake_query_interface, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    core_cursor_create
+};
+
+static FakeInspectable core_cursor_factory = { core_cursor_factory_vtable, 1, 0 };
 
 static const void *thread_pool_factory_vtable[9] = {
     fake_query_interface, fake_add_ref, fake_release,
@@ -10081,6 +10145,13 @@ static HRESULT WINAPI win32_get_activation_factory(
         return S_OK;
     }
     if (class_name &&
+        lstrcmpW(class_name, L"Windows.UI.Core.CoreCursor") == 0) {
+        log_line("redirected Windows.UI.Core.CoreCursor");
+        *result = &core_cursor_factory;
+        fake_add_ref(&core_cursor_factory);
+        return S_OK;
+    }
+    if (class_name &&
         lstrcmpW(class_name, L"Windows.UI.Core.CoreWindow") == 0) {
         log_line("redirected Windows.UI.Core.CoreWindow");
         *result = &core_window_factory;
@@ -12546,6 +12617,189 @@ static void arm32_iat_format_levels(char *out, SIZE_T out_size, const UINT *leve
         used += (SIZE_T)wsprintfA(out + used, "%04X ", levels[index]);
 }
 
+/* 1.1.5 builds its own device and later asks IDXGIFactory2::CreateSwapChainForComposition
+ * (vtable slot 24). That chain is not attached to the HWND, so the hook turns the call
+ * into CreateSwapChainForHwnd on game_window. Slot numbers match the 0.10.4 panel path. */
+typedef struct Mc115SwapDesc {
+    UINT Width;
+    UINT Height;
+    UINT Format;
+    UINT Stereo;
+    UINT SampleCount;
+    UINT SampleQuality;
+    UINT BufferUsage;
+    UINT BufferCount;
+    UINT Scaling;
+    UINT SwapEffect;
+    UINT AlphaMode;
+    UINT Flags;
+} Mc115SwapDesc;
+
+typedef HRESULT (WINAPI *Mc115CreateHwndFn)(void *, void *, HWND, const Mc115SwapDesc *, void *, void *, void **);
+typedef HRESULT (WINAPI *Mc115CreateCompFn)(void *, void *, const Mc115SwapDesc *, void *, void **);
+typedef HRESULT (WINAPI *Mc115PresentFn)(void *, UINT, UINT);
+
+static Mc115CreateHwndFn mc115_orig_for_hwnd;
+static Mc115CreateCompFn mc115_orig_for_comp;
+static Mc115PresentFn mc115_orig_present;
+static void *mc115_hwnd_chain;
+static void *mc115_dxgi_factory;
+static void *mc115_d3d_device;
+static volatile LONG mc115_present_count;
+
+static HRESULT WINAPI mc115_present_hook(void *chain, UINT interval, UINT flags)
+{
+    HRESULT result = mc115_orig_present(chain, interval, flags);
+    if (SUCCEEDED(result)) InterlockedIncrement(&mc115_present_count);
+    return result;
+}
+
+static void mc115_watch_present(void *chain)
+{
+    void **vtable;
+    void *hook;
+
+    if (!chain || IsBadReadPtr(chain, sizeof(void *))) return;
+    vtable = *(void ***)chain;
+    if (!vtable || IsBadReadPtr(vtable, 9 * sizeof(void *))) return;
+    hook = (void *)((ULONG_PTR)mc115_present_hook | 1u);
+    if (vtable[8] == hook) return;
+    mc115_orig_present = (Mc115PresentFn)vtable[8];
+    arm32_patch_cell(&vtable[8], vtable[8], hook, NULL, "IDXGISwapChain::Present");
+}
+
+static HRESULT WINAPI mc115_create_swapchain_for_composition(
+    void *factory, void *device, const Mc115SwapDesc *desc, void *restrict_to_output, void **swapchain)
+{
+    static const char labels[] = { 'a', 'b', 'c', 'd' };
+    HRESULT result = E_FAIL;
+    HRESULT first = E_FAIL;
+    void *chain = NULL;
+    unsigned attempt;
+    char line[220];
+
+    if (!swapchain) return E_INVALIDARG;
+    *swapchain = NULL;
+    if (!desc || !mc115_orig_for_hwnd) {
+        log_line("1.1.5 CreateSwapChainForComposition: missing desc or HWND creator");
+        return E_INVALIDARG;
+    }
+    wsprintfA(line, "1.1.5 CreateSwapChainForComposition: %ux%u fmt=%u buffers=%u effect=%u scaling=%u flags=%08lx window=%p",
+              desc->Width, desc->Height, desc->Format, desc->BufferCount, desc->SwapEffect, desc->Scaling,
+              (unsigned long)desc->Flags, (void *)game_window);
+    log_line(line);
+    if (game_window && IsWindow(game_window)) {
+        for (attempt = 0; attempt < 4; ++attempt) {
+            Mc115SwapDesc trial = *desc;
+            if (attempt == 1) trial.Scaling = 1;          /* DXGI_SCALING_NONE */
+            else if (attempt == 2) trial.SwapEffect = 0;  /* DXGI_SWAP_EFFECT_DISCARD */
+            else if (attempt == 3) {
+                trial.SwapEffect = 0;
+                trial.BufferCount = 1;
+            }
+            chain = NULL;
+            result = mc115_orig_for_hwnd(factory, device, game_window, &trial, NULL, NULL, &chain);
+            if (attempt == 0) first = result;
+            wsprintfA(line, "1.1.5 CreateSwapChainForHwnd attempt %c hr=%08lx chain=%p %ux%u",
+                      labels[attempt], (unsigned long)result, chain, trial.Width, trial.Height);
+            log_line(line);
+            if (SUCCEEDED(result) && chain) break;
+            chain = NULL;
+        }
+    }
+    if (!chain) {
+        wsprintfA(line, "1.1.5 HWND swap chain failed (first hr=%08lx); using the composition chain",
+                  (unsigned long)first);
+        log_line(line);
+        return mc115_orig_for_comp
+            ? mc115_orig_for_comp(factory, device, desc, restrict_to_output, swapchain)
+            : first;
+    }
+    mc115_watch_present(chain);
+    if (mc115_hwnd_chain && mc115_hwnd_chain != chain) {
+        void **old_vt = *(void ***)mc115_hwnd_chain;
+        typedef ULONG (WINAPI *RelFn)(void *);
+        if (old_vt && !IsBadReadPtr(old_vt, 3 * sizeof(void *)))
+            ((RelFn)old_vt[2])(mc115_hwnd_chain);
+    }
+    mc115_hwnd_chain = chain;
+    *swapchain = chain;
+    log_line("1.1.5 HWND swap chain is the one the game will Present");
+    return S_OK;
+}
+
+static void mc115_patch_composition_factory(void *device)
+{
+    static const GUID dxgi_device_iid = {
+        0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}
+    };
+    static const GUID factory2_iid = {
+        0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}
+    };
+    typedef HRESULT (WINAPI *QiFn)(void *, const GUID *, void **);
+    typedef HRESULT (WINAPI *GetAdapterFn)(void *, void **);
+    typedef HRESULT (WINAPI *GetParentFn)(void *, const GUID *, void **);
+    typedef ULONG (WINAPI *RelFn)(void *);
+    void *dxgi_device = NULL;
+    void *adapter = NULL;
+    void *factory = NULL;
+    void **device_vt;
+    void **adapter_vt;
+    void **factory_vt;
+    void *hook;
+    HRESULT result;
+
+    if (!host_is_115 || !device || IsBadReadPtr(device, sizeof(void *))) return;
+    device_vt = *(void ***)device;
+    if (!device_vt || IsBadReadPtr(device_vt, 8 * sizeof(void *))) return;
+    result = ((QiFn)device_vt[0])(device, &dxgi_device_iid, &dxgi_device);
+    if (FAILED(result) || !dxgi_device) {
+        log_hresult("1.1.5 IDXGIDevice QI", result);
+        return;
+    }
+    device_vt = *(void ***)dxgi_device;
+    result = ((GetAdapterFn)device_vt[7])(dxgi_device, &adapter);
+    ((RelFn)device_vt[2])(dxgi_device);
+    if (FAILED(result) || !adapter) {
+        log_hresult("1.1.5 IDXGIDevice::GetAdapter", result);
+        return;
+    }
+    adapter_vt = *(void ***)adapter;
+    result = ((GetParentFn)adapter_vt[6])(adapter, &factory2_iid, &factory);
+    ((RelFn)adapter_vt[2])(adapter);
+    if (FAILED(result) || !factory) {
+        log_hresult("1.1.5 IDXGIAdapter::GetParent(IDXGIFactory2)", result);
+        return;
+    }
+    factory_vt = *(void ***)factory;
+    hook = (void *)((ULONG_PTR)mc115_create_swapchain_for_composition | 1u);
+    if (!factory_vt || IsBadReadPtr(factory_vt, 25 * sizeof(void *))) {
+        log_line("1.1.5 IDXGIFactory2 vtable is unreadable");
+    } else if (factory_vt[24] == hook) {
+        log_line("1.1.5 IDXGIFactory2 composition slot is already redirected");
+    } else {
+        mc115_orig_for_hwnd = (Mc115CreateHwndFn)factory_vt[15];
+        mc115_orig_for_comp = (Mc115CreateCompFn)factory_vt[24];
+        if (arm32_patch_cell(&factory_vt[24], factory_vt[24], hook, NULL,
+                             "IDXGIFactory2::CreateSwapChainForComposition")) {
+            char line[160];
+            wsprintfA(line, "1.1.5 composition swap chain redirected to HWND (ForHwnd=%p)",
+                      (void *)mc115_orig_for_hwnd);
+            log_line(line);
+        }
+    }
+    if (factory_vt && !IsBadReadPtr(factory_vt, 3 * sizeof(void *))) {
+        ((RelFn)factory_vt[1])(factory);
+        if (mc115_dxgi_factory && mc115_dxgi_factory != factory) {
+            void **old_vt = *(void ***)mc115_dxgi_factory;
+            if (old_vt && !IsBadReadPtr(old_vt, 3 * sizeof(void *)))
+                ((RelFn)old_vt[2])(mc115_dxgi_factory);
+        }
+        mc115_dxgi_factory = factory;
+        ((RelFn)factory_vt[2])(factory);
+    }
+}
+
 /* No WARP retry here: the game retries once with D3D_DRIVER_TYPE_WARP itself (InitDevice 0x5BC3EC) and calls this hook
  * again, so the clamp applies to the retry as well.  No captured device either (the game's own QIs work natively). */
 static HRESULT win32_d3d11_create_device(
@@ -12601,6 +12855,10 @@ static HRESULT win32_d3d11_create_device(
             "D3D11CreateDevice driver=%u OK: HRESULT 0x%08lX selected feature level=0x%04X device=%p context=%p",
             driver_type, (unsigned long)result, selected_feature_level ? *selected_feature_level : 0,
             device ? (void *)*device : NULL, immediate_context ? (void *)*immediate_context : NULL);
+        if (device && *device) {
+            mc115_d3d_device = *device;
+            mc115_patch_composition_factory(*device);
+        }
     } else {
         wsprintfA(line, "D3D11CreateDevice driver=%u FAILED: HRESULT 0x%08lX%s", driver_type,
                   (unsigned long)result,
@@ -15735,18 +15993,799 @@ static void start_115_constructor_watchdog(void)
     log_line("Minecraft 1.1.5 constructor watchdog armed for 3s/10s snapshots");
 }
 
+#ifdef WIN32CRAFT_ARM32
+/* 1.1.5's input work item QIs the XAML holder for ISwapChainPanel and calls
+ * CreateCoreIndependentInputSource. A null holder faults at game RVA 0x51776E.
+ * The source it gets back is ICoreInputSourceBase (slot 6 get_Dispatcher) and,
+ * after QI, ICorePointerInputSource (slots 18/20/22/24 are the pointer events). */
+static const GUID mc115_iid_panel = {0xC589644F,0xEBA8,0x427A,{0xB7,0x5A,0x9F,0x1F,0x93,0xA1,0x1A,0xE9}};
+static const GUID mc115_iid_pointer = {0xBBF1BB18,0xE47A,0x48EB,{0x88,0x07,0xF8,0xF8,0xD3,0xEA,0x45,0x51}};
+static const GUID mc115_iid_unknown = {0x00000000,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
+static const GUID mc115_iid_inspectable = {0xAF86E2E0,0xB12D,0x4C6A,{0x9C,0x5A,0xD7,0xAA,0x65,0x10,0x1E,0x90}};
+static FakeInspectable mc115_swap_panel;
+static FakeInspectable mc115_input_base;
+static FakeInspectable mc115_input_pointer;
+/* PointerEventArgs / PointerPoint / PointerDevice / PointerPointProperties.
+ * The four handlers the game subscribes read get_CurrentPoint, then PointerId,
+ * PointerDeviceType (2 = mouse), Position, Properties and the three mouse buttons. */
+static FakeInspectable mc115_pointer_args;
+static FakeInspectable mc115_pointer_point;
+static FakeInspectable mc115_pointer_device;
+static FakeInspectable mc115_pointer_props;
+static float mc115_pointer_x;
+static float mc115_pointer_y;
+static BYTE mc115_pointer_left;
+static BYTE mc115_pointer_right;
+static BYTE mc115_pointer_middle;
+static int mc115_wheel_delta;
+/* PointerDeviceType: 0 = Touch (MultitouchItem, on-screen controls), 2 = Mouse. */
+static UINT32 mc115_pointer_device_type = 2;
+static UINT32 mc115_pointer_id = 1;
+static void *mc115_handler_moved;
+static void *mc115_handler_pressed;
+static void *mc115_handler_released;
+static void *mc115_handler_wheel;
+static FakeInspectable mc115_key_args;
+static FakeInspectable mc115_char_args;
+static FakeInspectable mc115_mouse_args;
+static UINT32 mc115_key_code;
+static int mc115_mouse_dx;
+static int mc115_mouse_dy;
+
+static BOOL mc115_iid_is(REFIID iid, const GUID *expected)
+{
+    return iid && expected && memcmp(iid, expected, sizeof(GUID)) == 0;
+}
+
+static HRESULT WINAPI mc115_s_ok(void *self)
+{
+    (void)self;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_event_add(void *self, void *handler, LONGLONG *token)
+{
+    (void)self;
+    (void)handler;
+    if (token) *token = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_keep_handler(void **slot, void *handler, LONGLONG *token, const char *name)
+{
+    void **table;
+    if (handler && *slot != handler) {
+        table = *(void ***)handler;
+        if (table && table[1]) ((ULONG (WINAPI *)(void *))table[1])(handler);
+        *slot = handler;
+        log_pointer(name, handler);
+    }
+    if (token) *token = 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_add_moved(void *self, void *handler, LONGLONG *token)
+{
+    (void)self;
+    return mc115_keep_handler(&mc115_handler_moved, handler, token, "1.1.5 PointerMoved handler");
+}
+
+static HRESULT WINAPI mc115_add_pressed(void *self, void *handler, LONGLONG *token)
+{
+    (void)self;
+    return mc115_keep_handler(&mc115_handler_pressed, handler, token, "1.1.5 PointerPressed handler");
+}
+
+static HRESULT WINAPI mc115_add_released(void *self, void *handler, LONGLONG *token)
+{
+    (void)self;
+    return mc115_keep_handler(&mc115_handler_released, handler, token, "1.1.5 PointerReleased handler");
+}
+
+static HRESULT WINAPI mc115_add_wheel(void *self, void *handler, LONGLONG *token)
+{
+    (void)self;
+    return mc115_keep_handler(&mc115_handler_wheel, handler, token, "1.1.5 PointerWheelChanged handler");
+}
+
+static HRESULT WINAPI mc115_qi_self(FakeInspectable *object, REFIID iid, void **result)
+{
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (mc115_iid_is(iid, &mc115_iid_unknown) || mc115_iid_is(iid, &mc115_iid_inspectable)) {
+        *result = object;
+        fake_add_ref(object);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static HRESULT WINAPI mc115_get_current_point(void *self, void **value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = &mc115_pointer_point;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_get_pointer_device(void *self, void **value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = &mc115_pointer_device;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_get_position(void *self, float *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    value[0] = mc115_pointer_x;
+    value[1] = mc115_pointer_y;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_get_pointer_id(void *self, UINT32 *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_pointer_id ? mc115_pointer_id : 1;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_get_properties(void *self, void **value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = &mc115_pointer_props;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_out_u32_zero(void *self, UINT32 *value)
+{
+    (void)self;
+    if (value) *value = 0;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_out_byte_zero(void *self, BYTE *value)
+{
+    (void)self;
+    if (value) *value = 0;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_device_type_mouse(void *self, UINT32 *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_pointer_device_type;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_left_button(void *self, BYTE *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_pointer_left;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_right_button(void *self, BYTE *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_pointer_right;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_middle_button(void *self, BYTE *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_pointer_middle;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_mouse_wheel(void *self, int *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_wheel_delta;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_in_contact(void *self, BYTE *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_pointer_left;
+    return S_OK;
+}
+
+/* kind 0 = moved, 1 = pressed, 2 = released. Client pixels, scale 1.
+ * device_type 0 makes the 1.1.5 handlers build a MultitouchItem (the same
+ * item 1.2.8 uses to enter Touch mode). device_type 2 stays a MouseItem. */
+static void mc115_pointer_from_mouse(int kind, int x, int y, int left,
+                                     UINT32 device_type, UINT32 pointer_id)
+{
+    typedef HRESULT (WINAPI *InvokeFn)(void *, void *, void *);
+    static unsigned logged;
+    void *handler = kind == 1 ? mc115_handler_pressed :
+                    kind == 2 ? mc115_handler_released : mc115_handler_moved;
+    void **table = handler ? *(void ***)handler : NULL;
+    const char *name = kind == 1 ? "pressed" : kind == 2 ? "released" : "moved";
+    char line[180];
+
+    mc115_pointer_x = (float)x;
+    mc115_pointer_y = (float)y;
+    mc115_pointer_left = left ? 1 : 0;
+    mc115_pointer_device_type = device_type;
+    mc115_pointer_id = pointer_id ? pointer_id : 1;
+    if (!table || !table[3]) {
+        if (logged < 4) {
+            ++logged;
+            wsprintfA(line, "1.1.5 pointer %s at %d,%d dropped: handler not registered", name, x, y);
+            log_line(line);
+        }
+        return;
+    }
+    __try {
+        HRESULT hr = ((InvokeFn)table[3])(handler, &mc115_input_pointer, &mc115_pointer_args);
+        if (logged < 8) {
+            ++logged;
+            wsprintfA(line, "1.1.5 pointer %s at %d,%d left=%d type=%u id=%u hr=0x%08lx",
+                      name, x, y, (int)mc115_pointer_left,
+                      (unsigned)mc115_pointer_device_type,
+                      (unsigned)mc115_pointer_id, (unsigned long)hr);
+            log_line(line);
+        }
+    }     __except (1) {
+        wsprintfA(line, "1.1.5 pointer %s at %d,%d faulted", name, x, y);
+        log_line(line);
+    }
+}
+
+/* PointerWheelChanged reads MouseWheelDelta (properties slot 0x4c) and turns
+ * a non-zero value into the same mouse action as a scroll notch. */
+static void mc115_post_wheel(int delta, int x, int y)
+{
+    typedef HRESULT (WINAPI *InvokeFn)(void *, void *, void *);
+    void *handler = mc115_handler_wheel;
+    void **table = handler ? *(void ***)handler : NULL;
+    static unsigned logged;
+    char line[140];
+
+    mc115_pointer_x = (float)x;
+    mc115_pointer_y = (float)y;
+    mc115_wheel_delta = delta;
+    if (!table || !table[3]) {
+        mc115_wheel_delta = 0;
+        if (logged < 4) {
+            ++logged;
+            log_line("1.1.5 wheel dropped: handler not registered");
+        }
+        return;
+    }
+    __try {
+        ((InvokeFn)table[3])(handler, &mc115_input_pointer, &mc115_pointer_args);
+        if (logged < 6) {
+            ++logged;
+            wsprintfA(line, "1.1.5 wheel delta %d at %d,%d", delta, x, y);
+            log_line(line);
+        }
+    } __except (1) {
+        log_line("1.1.5 wheel faulted");
+    }
+    mc115_wheel_delta = 0;
+}
+
+static HRESULT WINAPI mc115_get_key_code(void *self, UINT32 *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = mc115_key_code;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_get_mouse_delta(void *self, int *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    value[0] = mc115_mouse_dx;
+    value[1] = mc115_mouse_dy;
+    return S_OK;
+}
+
+static const void *mc115_key_args_vtable[] = {
+    mc115_qi_self, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_get_key_code, mc115_out_u32_zero
+};
+
+static const void *mc115_mouse_args_vtable[] = {
+    mc115_qi_self, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_get_mouse_delta
+};
+
+static void mc115_invoke_core(void *handler, void *args, const char *name)
+{
+    /* The object registered with CoreWindow is a C++/CX delegate. Its first
+     * vtable slot 3 is not Invoke: it returns S_OK and never reaches the
+     * lambda, so KeyDown/CharacterReceived were accepted and then discarded.
+     * The lambda lives in the functor at +0x54; that functor's slot 1 unwraps
+     * the captured HID controller and calls KeyDown / KeyUp / CharacterReceived. */
+    typedef void (*FunctorInvokeFn)(void *, void *, void *);
+    static unsigned logged;
+    BYTE *functor = NULL;
+    void **ftable = NULL;
+    char line[180];
+
+    if (handler && !IsBadReadPtr(handler, 0x58))
+        functor = *(BYTE **)((BYTE *)handler + 0x54);
+    if (functor && !IsBadReadPtr(functor, 0x10))
+        ftable = *(void ***)functor;
+    if (!ftable || !ftable[1]) {
+        if (logged < 4) {
+            ++logged;
+            wsprintfA(line, "1.1.5 %s dropped: handler not registered", name);
+            log_line(line);
+        }
+        return;
+    }
+    __try {
+        ((FunctorInvokeFn)ftable[1])(functor, &win32_core_window, args);
+        if (logged < 12) {
+            ++logged;
+            wsprintfA(line, "1.1.5 %s delivered", name);
+            log_line(line);
+        }
+    } __except (1) {
+        wsprintfA(line, "1.1.5 %s faulted", name);
+        log_line(line);
+    }
+}
+
+static void mc115_post_key(UINT virtual_key, BOOL pressed)
+{
+    mc115_key_args.vtable = mc115_key_args_vtable;
+    mc115_key_args.references = 1;
+    mc115_key_code = virtual_key;
+    mc115_invoke_core(pressed ? core_window_key_down_handler_116
+                              : core_window_key_up_handler_116,
+                      &mc115_key_args, pressed ? "KeyDown" : "KeyUp");
+}
+
+static void mc115_post_char(UINT code)
+{
+    mc115_char_args.vtable = mc115_key_args_vtable;
+    mc115_char_args.references = 1;
+    mc115_key_code = code;
+    mc115_invoke_core(core_window_character_handler_116, &mc115_char_args, "CharacterReceived");
+}
+
+static void mc115_post_mouse_delta(int dx, int dy)
+{
+    char line[120];
+    static unsigned logged;
+    mc115_mouse_args.vtable = mc115_mouse_args_vtable;
+    mc115_mouse_args.references = 1;
+    mc115_mouse_dx = dx;
+    mc115_mouse_dy = dy;
+    if (logged < 8) {
+        ++logged;
+        wsprintfA(line, "1.1.5 mouse delta %d,%d", dx, dy);
+        log_line(line);
+    }
+    mc115_invoke_core(mc115_mouse_moved_handler, &mc115_mouse_args, "MouseMoved");
+}
+
+/* The KeyDown delegate captures the HID controller.  Its layout (sub_5150fc)
+ * stores the lambda at functor+8 and the embedded interface at functor+4.
+ * That interface is the controller object at +8, so the controller itself is
+ * eight bytes earlier.  +0x44 == 1 asks the HID poll to grab the pointer;
+ * calling the same poster the poll uses does it on the next dispatcher drain. */
+static BYTE *mc115_hid_controller(void)
+{
+    BYTE *handler = (BYTE *)core_window_key_down_handler_116;
+    BYTE *functor = NULL;
+    BYTE *captured = NULL;
+    BYTE *hid = NULL;
+    ULONG_PTR base = 0, size = 0, lambda = 0, vt = 0, vt8 = 0;
+    char line[220];
+    static unsigned dumped;
+
+    arm32_game_image_range(&base, &size);
+    if (handler && !IsBadReadPtr(handler, 0x58))
+        functor = *(BYTE **)(handler + 0x54);
+    if (functor && !IsBadReadPtr(functor, 0x10)) {
+        lambda = *(ULONG_PTR *)(functor + 8);
+        captured = *(BYTE **)(functor + 4);
+    }
+    if (captured && !IsBadReadPtr(captured, 0x10))
+        vt = *(ULONG_PTR *)captured;
+    if (captured && (ULONG_PTR)captured > 0x10000 &&
+        !IsBadReadPtr(captured - 8, 0x10))
+        vt8 = *(ULONG_PTR *)(captured - 8);
+    if (dumped < 2 && captured && !IsBadReadPtr(captured, 0x40)) {
+        unsigned i;
+        ++dumped;
+        wsprintfA(line,
+            "1.1.5 hid probe handler=%p functor=%p lambdaRva=%lx captured=%p",
+            handler, functor,
+            (lambda && base && (lambda & ~1u) >= base) ? (unsigned long)((lambda & ~1u) - base) : 0,
+            captured);
+        log_line(line);
+        for (i = 0; i < 8; ++i) {
+            ULONG_PTR word = ((ULONG_PTR *)captured)[i];
+            wsprintfA(line, "1.1.5 hid probe [%u]=%lx%s", i, (unsigned long)word,
+                      (word >= base && word < base + size) ? " game" : "");
+            log_line(line);
+        }
+    }
+    if (!functor || ((lambda & ~1u) - base) != 0x513248u) return NULL;
+    if (!captured || IsBadReadPtr(captured, 0x10)) return NULL;
+    /* sub_70bd0 stores a wrapper.  Its +0xC is the raw controller (or the
+     * controller's embedded interface at +8). */
+    {
+        BYTE *inner = (BYTE *)((ULONG_PTR *)captured)[3];
+        ULONG_PTR inner_vt = 0, inner_vt8 = 0;
+        if (inner && !IsBadReadPtr(inner, 0x50))
+            inner_vt = *(ULONG_PTR *)inner;
+        if (inner && (ULONG_PTR)inner > 0x10000 && !IsBadReadPtr(inner - 8, 0x50))
+            inner_vt8 = *(ULONG_PTR *)(inner - 8);
+        if (dumped < 4) {
+            wsprintfA(line, "1.1.5 hid inner=%p vt=%lx vt8=%lx",
+                      inner, (unsigned long)inner_vt, (unsigned long)inner_vt8);
+            log_line(line);
+        }
+        if (inner_vt >= base && inner_vt < base + size && inner[0x42] <= 1)
+            hid = inner;
+        else if (inner_vt8 >= base && inner_vt8 < base + size &&
+                 (inner - 8)[0x42] <= 1)
+            hid = inner - 8;
+    }
+    if (!hid && vt >= base && vt < base + size) hid = captured;
+    (void)vt8;
+    return hid;
+}
+
+static void mc115_request_pointer_mode(int mode)
+{
+    typedef void (*Mc115PointerModeFn)(void *);
+    BYTE *hid = mc115_hid_controller();
+    BYTE *image = game_image;
+    ULONG_PTR rva = mode == 2 ? 0x513facu : 0x513dd8u;
+    char line[160];
+    static unsigned logged;
+
+    if (!hid || !image) {
+        if (logged < 4) {
+            ++logged;
+            log_line("1.1.5 pointer mode: HID controller not found");
+        }
+        return;
+    }
+    if (logged < 8) {
+        ++logged;
+        wsprintfA(line, "1.1.5 pointer mode %d hid=%p flag42=%u request44=%lu",
+                  mode, hid, (unsigned)hid[0x42],
+                  (unsigned long)*(unsigned *)(hid + 0x44));
+        log_line(line);
+    }
+    if (mode == 1 && hid[0x42]) return;
+    if (mode == 2 && !hid[0x42]) return;
+    __try {
+        ((Mc115PointerModeFn)ARM32_THUMB_FUNCTION(image + rva))(hid);
+    } __except (1) {
+        log_line("1.1.5 pointer mode call faulted");
+    }
+}
+
+/* Entering a world stores a one-frame command at HID+0x44: 1 grabs the look
+ * cursor, 2 gives it back to a menu. The poll that would turn that command
+ * into SetPointerCapture has no caller on this image, so a real mouse switched
+ * the HUD to keyboard/mouse and then left the cursor free. Consume the command
+ * here, the same way 1.2.8 does, and keep the grab across frames. A text field
+ * (+0x40) and a finger both release it without forgetting the world's request. */
+static void mc115_apply_pointer_command(void)
+{
+    BYTE *hid = mc115_hid_controller();
+    unsigned command;
+    BOOL look;
+    static unsigned latched;
+    static int previous = -1;
+    char line[120];
+
+    if (!hid || IsBadReadPtr(hid + 0x48, 4)) return;
+    command = *(unsigned *)(hid + 0x44);
+    if (command == 1 || command == 2) {
+        *(unsigned *)(hid + 0x44) = 0;
+        /* App activation asks for look once before the main menu owns the
+         * pointer. The first click drops that guard. */
+        if (!(command == 1 && initial_menu_cursor_guard)) {
+            if (command == 2) initial_menu_cursor_guard = FALSE;
+            if (command != latched) {
+                latched = command;
+                wsprintfA(line, "1.1.5 pointer command %u", command);
+                log_line(line);
+            }
+        }
+    }
+    if (!latched) return;
+    look = latched == 1 && hid[0x40] == 0 && !arm32_input_touch_active();
+    hid[0x42] = look ? 1 : 0;
+    if ((BOOL)host_relative_requested != look) {
+        host_relative_requested = look;
+        mouse_clip_dirty = TRUE;
+    }
+    if ((int)look == previous) return;
+    previous = (int)look;
+    log_line(look ? "1.1.5 pointer: cursor locked to the crosshair"
+                  : "1.1.5 pointer: cursor released");
+}
+
+static HRESULT WINAPI mc115_event_remove(void *self, LONGLONG token)
+{
+    (void)self;
+    (void)token;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_scale(void *self, float *value)
+{
+    (void)self;
+    if (!value) return E_POINTER;
+    *value = 1.0f;
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_get_dispatcher(void *self, void **result)
+{
+    (void)self;
+    if (!result) return E_POINTER;
+    *result = &win32_core_dispatcher;
+    fake_add_ref(&win32_core_dispatcher);
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_create_input_source(void *self, int device_types, void **result)
+{
+    char line[120];
+    (void)self;
+    if (!result) return E_POINTER;
+    *result = &mc115_input_base;
+    fake_add_ref(&mc115_input_base);
+    wsprintfA(line, "1.1.5 SwapChainPanel.CreateCoreIndependentInputSource(types=%d) -> %p",
+              device_types, (void *)&mc115_input_base);
+    log_line(line);
+    return S_OK;
+}
+
+static HRESULT WINAPI mc115_panel_qi(FakeInspectable *object, REFIID iid, void **result)
+{
+    (void)object;
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (mc115_iid_is(iid, &mc115_iid_unknown) || mc115_iid_is(iid, &mc115_iid_inspectable) ||
+        mc115_iid_is(iid, &mc115_iid_panel)) {
+        *result = &mc115_swap_panel;
+        fake_add_ref(&mc115_swap_panel);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static HRESULT WINAPI mc115_base_qi(FakeInspectable *object, REFIID iid, void **result)
+{
+    (void)object;
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (mc115_iid_is(iid, &mc115_iid_unknown) || mc115_iid_is(iid, &mc115_iid_inspectable)) {
+        *result = &mc115_input_base;
+        fake_add_ref(&mc115_input_base);
+        return S_OK;
+    }
+    if (mc115_iid_is(iid, &mc115_iid_pointer)) {
+        *result = &mc115_input_pointer;
+        fake_add_ref(&mc115_input_pointer);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static HRESULT WINAPI mc115_pointer_qi(FakeInspectable *object, REFIID iid, void **result)
+{
+    (void)object;
+    if (!result) return E_POINTER;
+    *result = NULL;
+    if (mc115_iid_is(iid, &mc115_iid_unknown) || mc115_iid_is(iid, &mc115_iid_inspectable) ||
+        mc115_iid_is(iid, &mc115_iid_pointer)) {
+        *result = &mc115_input_pointer;
+        fake_add_ref(&mc115_input_pointer);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static const void *mc115_panel_vtable[] = {
+    mc115_panel_qi, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_scale, mc115_scale,
+    mc115_event_add, mc115_event_remove,
+    mc115_create_input_source
+};
+static const void *mc115_base_vtable[] = {
+    mc115_base_qi, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_get_dispatcher, mc115_s_ok
+};
+static const void *mc115_pointer_vtable[] = {
+    mc115_pointer_qi, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_s_ok, mc115_s_ok, mc115_s_ok, mc115_s_ok, mc115_s_ok, mc115_s_ok,
+    mc115_event_add, mc115_event_remove,       /* 12 PointerCaptureLost */
+    mc115_event_add, mc115_event_remove,       /* 14 PointerEntered */
+    mc115_event_add, mc115_event_remove,       /* 16 PointerExited */
+    mc115_add_moved, mc115_event_remove,       /* 18 PointerMoved */
+    mc115_add_pressed, mc115_event_remove,     /* 20 PointerPressed */
+    mc115_add_released, mc115_event_remove,    /* 22 PointerReleased */
+    mc115_add_wheel, mc115_event_remove        /* 24 PointerWheelChanged */
+};
+static const void *mc115_args_vtable[] = {
+    mc115_qi_self, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_get_current_point, mc115_out_u32_zero
+};
+static const void *mc115_point_vtable[] = {
+    mc115_qi_self, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_get_pointer_device, mc115_get_position, mc115_get_position,
+    mc115_get_pointer_id, mc115_out_u32_zero, mc115_out_u32_zero,
+    mc115_in_contact, mc115_get_properties
+};
+static const void *mc115_device_vtable[] = {
+    mc115_qi_self, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_device_type_mouse
+};
+static const void *mc115_props_vtable[] = {
+    mc115_qi_self, fake_add_ref, fake_release,
+    fake_get_iids, fake_get_runtime_class_name, fake_get_trust_level,
+    mc115_out_u32_zero, mc115_out_byte_zero, mc115_out_byte_zero,
+    mc115_out_u32_zero, mc115_out_u32_zero, mc115_out_u32_zero,
+    mc115_out_u32_zero, mc115_out_u32_zero, mc115_out_u32_zero,
+    mc115_out_byte_zero, mc115_left_button, mc115_right_button,
+    mc115_middle_button, mc115_mouse_wheel
+};
+
+/* The keyboard show/hide lambdas QI a TextBox at object+0x2C and, when that
+ * pointer is null, still dereference the failed result (hide at 0x516A1A, show
+ * at 0x5166AC). There is no XAML tree. Each CBZ is retargeted past that use so
+ * the show lambda can return and the caller can reach InputPane.TryShow, which
+ * is what opens TabTip. */
+static void mc115_patch_null_textbox(BYTE *image)
+{
+    /* Hide function, then the shared helpers, then the show function. A null
+     * receiver skips the QI and the following call; the new CBZ lands after
+     * the Release (or on the helper epilogue). */
+    /* The last three are the chat text-sync (sub_515f54). Enter queues a
+     * line feed, and that function then QIs the missing TextBox and still
+     * calls put_Text / Select on the null result. Each CBZ lands after the
+     * Release, so the HSTRING is still copied onto the controller. */
+    static const DWORD rvas[] = {
+        0x005169F8u, 0x00516A3Au, 0x00516A80u,
+        0x0007A9BEu, 0x0007AC78u, 0x0007ACE4u, 0x0007AD4Cu,
+        0x0051668Au, 0x005166F2u, 0x0051674Cu, 0x00516794u, 0x005167D0u,
+        0x0051680Cu, 0x005168A4u, 0x005168F4u, 0x00516954u,
+        0x00515F76u, 0x0051604Au, 0x00516090u
+    };
+    static const BYTE original[] = {
+        0x73, 0x73, 0x73, 0x6B, 0x6B, 0x6B, 0x6B,
+        0x73, 0x73, 0x73, 0x73, 0x73, 0x73, 0x7B, 0x73, 0x73,
+        0x73, 0x73, 0x73
+    };
+    static const BYTE patched[] = {
+        0xE3, 0xF3, 0xC3, 0xF3, 0xF3, 0xEB, 0xF3,
+        0xE3, 0xE3, 0xF3, 0xC3, 0xC3, 0xE3, 0x9B, 0xA3, 0xA3,
+        0xE3, 0xF3, 0xE3
+    };
+    int index;
+    for (index = 0; index < (int)(sizeof(rvas) / sizeof(rvas[0])); ++index) {
+        BYTE *site = image + rvas[index];
+        DWORD old_protect = 0;
+        if (site[0] == patched[index] && site[1] == 0xB1) continue;
+        if (site[0] != original[index] || site[1] != 0xB1) {
+            char line[120];
+            wsprintfA(line, "1.1.5 TextBox skip: RVA %08lx is %02x %02x, left unchanged",
+                      (unsigned long)rvas[index], site[0], site[1]);
+            log_line(line);
+            continue;
+        }
+        if (!VirtualProtect(site, 2, PAGE_EXECUTE_READWRITE, &old_protect)) {
+            log_line("1.1.5 TextBox skip: VirtualProtect failed");
+            return;
+        }
+        site[0] = patched[index];
+        VirtualProtect(site, 2, old_protect, &old_protect);
+        FlushInstructionCache(GetCurrentProcess(), site, 2);
+    }
+    log_line("1.1.5: null TextBox uses in the keyboard show/hide lambdas are skipped");
+    /* sub_516acc falls through here when the TextBox is null and builds a real
+     * SolidColorBrush. That call throws, so the show lambda never returns and
+     * the caller never reaches InputPane.TryShow. Branch to the epilogue. */
+    {
+        BYTE *fallback = image + 0x00516C42u;
+        DWORD old_protect = 0;
+        if (fallback[0] == 0xE6 && fallback[1] == 0xE0) {
+            /* already patched */
+        } else if (fallback[0] != 0xD8 || fallback[1] != 0xF8 ||
+                   fallback[2] != 0x2C || fallback[3] != 0x30) {
+            char line[120];
+            wsprintfA(line, "1.1.5 keyboard sync: RVA 00516c42 is %02x %02x %02x %02x, left unchanged",
+                      fallback[0], fallback[1], fallback[2], fallback[3]);
+            log_line(line);
+        } else if (VirtualProtect(fallback, 4, PAGE_EXECUTE_READWRITE, &old_protect)) {
+            /* b #0x516e12; nop.  offset = 0x516e12 - (0x516c42 + 4) = 0x1cc */
+            fallback[0] = 0xE6;
+            fallback[1] = 0xE0;
+            fallback[2] = 0xBF;
+            fallback[3] = 0x00;
+            VirtualProtect(fallback, 4, old_protect, &old_protect);
+            FlushInstructionCache(GetCurrentProcess(), fallback, 4);
+            log_line("1.1.5: keyboard sync returns without the XAML brush");
+        } else {
+            log_line("1.1.5 keyboard sync: VirtualProtect failed");
+        }
+    }
+}
+
+static void mc115_prepare_xaml_panel(void)
+{
+    mc115_swap_panel.vtable = mc115_panel_vtable;
+    mc115_swap_panel.references = 1;
+    mc115_input_base.vtable = mc115_base_vtable;
+    mc115_input_base.references = 1;
+    mc115_input_pointer.vtable = mc115_pointer_vtable;
+    mc115_input_pointer.references = 1;
+    mc115_pointer_args.vtable = mc115_args_vtable;
+    mc115_pointer_args.references = 1;
+    mc115_pointer_point.vtable = mc115_point_vtable;
+    mc115_pointer_point.references = 1;
+    mc115_pointer_device.vtable = mc115_device_vtable;
+    mc115_pointer_device.references = 1;
+    mc115_pointer_props.vtable = mc115_props_vtable;
+    mc115_pointer_props.references = 1;
+}
+#endif
+
 static BOOL initialize_game_app_115(BYTE *image)
 {
+#ifdef WIN32CRAFT_ARM32
+    /* arm32/facts/mc115.md: factories and the DeviceResources singleton. */
+    GameCreateDeviceResourcesFn create_device_resources =
+        (GameCreateDeviceResourcesFn)(((ULONG_PTR)image + 0x0007CC0Cu) | 1u);
+    GameCreateAppMainXamlFn create_app_main =
+        (GameCreateAppMainXamlFn)(((ULONG_PTR)image + 0x0007BBDCu) | 1u);
+    const DWORD device_resources_global_rva = 0x01202AC8u;
+#else
     GameCreateDeviceResourcesFn create_device_resources =
         (GameCreateDeviceResourcesFn)(
             image + RVA_115_CREATE_DEVICE_RESOURCES);
     GameCreateAppMainXamlFn create_app_main =
         (GameCreateAppMainXamlFn)(
             image + RVA_115_CREATE_APP_MAIN_XAML);
+    const DWORD device_resources_global_rva = RVA_115_DEVICE_RESOURCES_GLOBAL;
+#endif
     void *device_resources = NULL;
     void *holder_result;
     void *core_window = &win32_core_window;
+#ifdef WIN32CRAFT_ARM32
+    void *xaml_panel;
+#else
     void *xaml_panel = NULL;
+#endif
     void *pointer_source = NULL;
     struct {
         int mode;
@@ -15766,7 +16805,7 @@ static BOOL initialize_game_app_115(BYTE *image)
     holder_result = create_device_resources(&device_resources);
     log_pointer("Minecraft 1.1.5 DeviceResources holder result", holder_result);
     log_pointer("Minecraft 1.1.5 DeviceResources pointer", device_resources);
-    *(void **)(image + RVA_115_DEVICE_RESOURCES_GLOBAL) =
+    *(void **)(image + device_resources_global_rva) =
         device_resources;
     game_device_resources = device_resources;
     if (!device_resources) {
@@ -15785,13 +16824,20 @@ static BOOL initialize_game_app_115(BYTE *image)
     ZeroMemory(&startup_context, sizeof(startup_context));
     startup_context.capacity = 15;
     game_app_main = NULL;
+#ifdef WIN32CRAFT_ARM32
+    mc115_prepare_xaml_panel();
+    mc115_patch_null_textbox(image);
+    xaml_panel = &mc115_swap_panel;
+#endif
     log_pointer("Minecraft 1.1.5 CoreWindow holder value", core_window);
     log_pointer("Minecraft 1.1.5 XAML panel holder value", xaml_panel);
     log_pointer("Minecraft 1.1.5 pointer source holder value", pointer_source);
     log_line("Minecraft 1.1.5 AppMainXaml factory begin");
     game115_main_thread_id = get_current_thread_id_dynamic();
     InterlockedExchange(&game115_appmain_factory_active, 1);
+#ifndef NDEBUG
     start_115_constructor_watchdog();
+#endif
     holder_result = call_game_create_app_main_xaml(
         create_app_main,
         &game_app_main, &startup_context,
@@ -17345,6 +18391,9 @@ static BOOL game_requests_relative_mouse(void)
     int command = 0;
     char line[128];
 
+    /* 1.1.5 asks for look mode through CoreWindow.SetPointerCapture / PointerCursor,
+     * not through the 1.2.8 HID command byte. Do not touch that controller. */
+    if (host_is_115) return arm32_relative_mouse_gate(host_relative_requested);
     if (!game_app_main) return arm32_relative_mouse_gate(host_relative_requested);
     platform = current_app_platform();
     controller = get_hid_controller(platform);
@@ -18127,6 +19176,9 @@ static void set_game_relative_actual(BOOL active)
     void *platform;
     BYTE *controller;
 
+#ifdef WIN32CRAFT_ARM32
+    if (host_is_115) return;
+#endif
     if (!game_app_main) return;
     platform = current_app_platform();
     controller = get_hid_controller(platform);
@@ -18980,6 +20032,169 @@ extern Win32CraftActivationFn Win32CraftActivationDispatcher;
  * hook (activation redirect, D3D11CreateDevice) could not be installed.  Not installed on ARM on purpose:
  * install_vccorlib_compat (the desktop vccorlib140.dll has real bodies; the IBox hooks would break it) and
  * install_create_file2_compat (CreateFile2 is native on 8.1/10). */
+/* 1.1.5 parses numbers with _strtod_l on a locale object that Wine's ucrt has
+ * already freed (the decimal-point pointer is the 0xFEEEFEEE fill). Parsing
+ * with the C locale avoids that object. */
+typedef double (*mc115_strtod_l_fn)(const char *, char **, void *);
+typedef double (*mc115_wcstod_l_fn)(const wchar_t *, wchar_t **, void *);
+static mc115_strtod_l_fn mc115_real_strtod_l;
+static mc115_wcstod_l_fn mc115_real_wcstod_l;
+
+/* Wine's ARM ucrt reads the C locale's decimal-point pointer and faults
+ * (the pointer is 0x002F0073). Parse the ASCII forms the game feeds these
+ * hooks and never call back into that parser. */
+static double mc115_parse_ascii(const char *text, const char **end)
+{
+    const char *s = text ? text : "";
+    int sign = 1;
+    int exponent = 0;
+    int exp_sign = 1;
+    double value = 0.0;
+    double scale = 1.0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '+') s++;
+    else if (*s == '-') { sign = -1; s++; }
+    if ((*s == 'i' || *s == 'I') && (s[1] == 'n' || s[1] == 'N')) {
+        s += (s[3] == 'i' || s[3] == 'I') ? 8 : 3;
+        if (end) *end = s;
+        return sign < 0 ? -1.0e300 : 1.0e300;
+    }
+    while (*s >= '0' && *s <= '9') {
+        value = value * 10.0 + (double)(*s - '0');
+        s++;
+    }
+    if (*s == '.') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            scale *= 0.1;
+            value += (double)(*s - '0') * scale;
+            s++;
+        }
+    }
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        if (*s == '+') s++;
+        else if (*s == '-') { exp_sign = -1; s++; }
+        while (*s >= '0' && *s <= '9') {
+            exponent = exponent * 10 + (*s - '0');
+            s++;
+        }
+        if (exponent > 300) exponent = 300;
+        exponent *= exp_sign;
+        if (exponent > 0) while (exponent--) value *= 10.0;
+        else while (exponent++) value *= 0.1;
+    }
+    if (end) *end = s;
+    return sign < 0 ? -value : value;
+}
+
+static double mc115_strtod_l(const char *text, char **end, void *locale)
+{
+    const char *stop = text;
+    (void)locale;
+    if (!text) {
+        if (end) *end = NULL;
+        return 0.0;
+    }
+    {
+        double value = mc115_parse_ascii(text, &stop);
+        if (end) *end = (char *)stop;
+        return value;
+    }
+}
+
+static double mc115_wcstod_l(const wchar_t *text, wchar_t **end, void *locale)
+{
+    char buffer[128];
+    const wchar_t *cursor = text;
+    const char *stop = buffer;
+    int count = 0;
+    double value;
+    (void)locale;
+    if (!text) {
+        if (end) *end = NULL;
+        return 0.0;
+    }
+    while (*cursor && count < (int)sizeof(buffer) - 1 && *cursor < 128) {
+        buffer[count++] = (char)*cursor++;
+    }
+    buffer[count] = 0;
+    value = mc115_parse_ascii(buffer, &stop);
+    if (end) *end = (wchar_t *)(text + (stop - buffer));
+    return value;
+}
+
+static double mc115_strtod(const char *text, char **end)
+{
+    return mc115_strtod_l(text, end, NULL);
+}
+
+static float mc115_strtof(const char *text, char **end)
+{
+    return (float)mc115_strtod_l(text, end, NULL);
+}
+
+static double mc115_atof(const char *text)
+{
+    return mc115_strtod_l(text, NULL, NULL);
+}
+
+static void mc115_hook_parser_image(BYTE *image, const char *where)
+{
+    char line[160];
+    int hooked = 0;
+    if (!image) return;
+    if (arm32_iat_hook_import(image, FALSE, "_strtod_l", 0, (void *)mc115_strtod_l, (void **)&mc115_real_strtod_l, "_strtod_l")) hooked++;
+    if (arm32_iat_hook_import(image, FALSE, "_wcstod_l", 0, (void *)mc115_wcstod_l, (void **)&mc115_real_wcstod_l, "_wcstod_l")) hooked++;
+    if (arm32_iat_hook_import(image, FALSE, "strtod", 0, (void *)mc115_strtod, NULL, "strtod")) hooked++;
+    if (arm32_iat_hook_import(image, FALSE, "strtof", 0, (void *)mc115_strtof, NULL, "strtof")) hooked++;
+    if (arm32_iat_hook_import(image, FALSE, "atof", 0, (void *)mc115_atof, NULL, "atof")) hooked++;
+    wsprintfA(line, "1.1.5: %s number parsers redirected: %d", where, hooked);
+    log_line(line);
+}
+
+/* The faulting instruction loads the locale decimal-point string and that
+ * pointer is garbage in this Wine ucrt. The following compare only wants to
+ * know whether the current character is the decimal point, so force '.'. */
+static void mc115_patch_ucrt_decimal(void)
+{
+    BYTE *ucrt = (BYTE *)GetModuleHandleA("ucrtbase.dll");
+    BYTE *site;
+    DWORD old_protect = 0;
+    static const BYTE expect[14] = {
+        0xdb,0xf8,0x08,0x10, 0xd1,0xf8,0xc0,0x10, 0x09,0x68, 0x91,0xf9,0x00,0x30
+    };
+    static const BYTE replace[14] = {
+        0x2e,0x23, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf, 0x00,0xbf
+    };
+    if (!ucrt) {
+        log_line("1.1.5: ucrtbase.dll is not loaded");
+        return;
+    }
+    site = ucrt + 0x4B8ECu;
+    if (memcmp(site, replace, 14) == 0) return;
+    if (memcmp(site, expect, 14) != 0) {
+        log_line("1.1.5: Wine ucrt decimal-point sequence does not match; not patched");
+        return;
+    }
+    if (!VirtualProtect(site, 14, PAGE_EXECUTE_READWRITE, &old_protect)) {
+        log_line("1.1.5: VirtualProtect on ucrtbase failed");
+        return;
+    }
+    memcpy(site, replace, 14);
+    VirtualProtect(site, 14, old_protect, &old_protect);
+    FlushInstructionCache(GetCurrentProcess(), site, 14);
+    log_line("1.1.5: Wine ucrt decimal point forced to '.'");
+}
+
+static void mc115_hook_locale_parsers(BYTE *image)
+{
+    if (!host_is_115) return;
+    mc115_hook_parser_image(image, "game");
+    mc115_hook_parser_image((BYTE *)GetModuleHandleA("msvcp140.dll"), "msvcp140");
+    mc115_patch_ucrt_decimal();
+}
+
 static BOOL install_arm32_iat_hooks(BYTE *image)
 {
     BOOL activation_ok;
@@ -18999,7 +20214,14 @@ static BOOL install_arm32_iat_hooks(BYTE *image)
         return FALSE;
     }
     if (!game_image) game_image = image;
-    if (!host_is_128 || host_is_115 || host_is_116 || host_is_windows7) {
+    if (host_is_115) {
+        /* 1.1.5 uses the same import names. Keep host_is_115 so the game-entry branch stays
+         * on the 1.1.5 factories, and host_is_128 so the shared WinRT fakes answer activations. */
+        host_is_128 = TRUE;
+        host_is_116 = FALSE;
+        host_is_windows7 = FALSE;
+        log_line("ARM32 IAT hooks: 1.1.5 image (host_is_115=1 host_is_128=1, live import names)");
+    } else if (!host_is_128 || host_is_116 || host_is_windows7) {
         log_line("ARM32 IAT hooks: host flags were not set for 1.2.8 - forcing host_is_128 only");
         host_is_128 = TRUE;
         host_is_115 = FALSE;
@@ -19021,6 +20243,7 @@ static BOOL install_arm32_iat_hooks(BYTE *image)
     if (!install_d3d_preprocess_trace(image, ARM_GFX_COMPAT_IAT_D3D_PREPROCESS_REFLECT)) optional_ok = FALSE;
     device_ok = install_d3d11_device_compat(image, ARM_PE_IMPORTS_D3D11_CREATE_DEVICE_IAT);
     if (!install_xbox_tcui_noops_128(image)) optional_ok = FALSE;
+    mc115_hook_locale_parsers(image);
     log_line("ARM32: vccorlib compat and CreateFile2 hooks are intentionally not installed");
 
     wsprintfA(line, "ARM32 IAT hooks: activation=%s d3d11=%s optional=%s",
@@ -19646,6 +20869,26 @@ static BOOL queue_mouse_event(int x, int y, DWORD payload,
     WORD event_y;
     char line[128];
 
+    if (host_is_115 && !payload && action >= 1 && action <= 4) {
+        /* Press records a click only when the HID byte (+0x48 left, +0x49
+         * right, +0x4a middle) was clear and the property is now 1. Release
+         * records the button-up only when that byte was set and the property
+         * is now 0. Both handlers then store the property back into the byte.
+         * Holding the property at 1 across PointerReleased skips the button-up,
+         * so a right click keeps placing and the next press is ignored. */
+        if (action == 1) mc115_pointer_left = pressed ? 1 : 0;
+        else if (action == 2) mc115_pointer_right = pressed ? 1 : 0;
+        else if (action == 3) mc115_pointer_middle = pressed ? 1 : 0;
+        if ((action == 2 || action == 3) && logged_events < 16) {
+            ++logged_events;
+            wsprintfA(line, "1.1.5 mouse button %u %s at %d,%d",
+                      (unsigned)action, pressed ? "down" : "up", x, y);
+            log_line(line);
+        }
+        if (action == 4) mc115_post_wheel((signed char)pressed, x, y);
+        else mc115_pointer_from_mouse(pressed ? 1 : 2, x, y, mc115_pointer_left, 2, 1);
+        return TRUE;
+    }
     if (!input_events_enabled) {
         if (!logged_disabled) {
             log_line("Win32 input injection is not available");
@@ -19721,6 +20964,12 @@ static BOOL queue_touch_event(int slot, int button_id, int data, int x, int y)
     BYTE pointer_id;
     char line[192];
 
+    if (host_is_115) {
+        if (button_id == 0) mc115_pointer_from_mouse(0, x, y, 1, 0, (UINT32)slot + 1);
+        else if (button_id == 1)
+            mc115_pointer_from_mouse(data ? 1 : 2, x, y, data ? 1 : 0, 0, (UINT32)slot + 1);
+        return TRUE;
+    }
     if (!input_events_enabled) {
         if (!logged_disabled) {
             log_line("ARM32 touch: input injection is not available (input_events_enabled is FALSE), touch events are dropped");
@@ -20207,9 +21456,112 @@ static BOOL queue_character_event(DWORD codepoint)
 }
 #endif /* WIN32CRAFT_ARM32 (input_hid: queue_keyboard_event, queue_character_event) */
 
+#ifdef WIN32CRAFT_ARM32
+/* The blinking caret means HIDController+0x40 is 1. That byte tells
+ * CharacterReceived and the Backspace-as-text path to return immediately,
+ * because a XAML TextBox is supposed to own the field. There is no TextBox,
+ * so the byte is cleared only for the call that inserts the character and
+ * then put back, and the caret stays up. */
+static void mc115_post_text_key(UINT virtual_key, BOOL pressed)
+{
+    BYTE *hid = mc115_hid_controller();
+    BYTE saved = 0;
+
+    if (hid) {
+        saved = hid[0x40];
+        hid[0x40] = 0;
+    }
+    mc115_post_key(virtual_key, pressed);
+    if (hid) hid[0x40] = saved;
+}
+
+static void mc115_post_text_char(UINT code)
+{
+    BYTE *hid = mc115_hid_controller();
+    BYTE saved = 0;
+    static unsigned logged;
+    char line[140];
+
+    if (hid) {
+        saved = hid[0x40];
+        if (logged < 6) {
+            ++logged;
+            wsprintfA(line, "1.1.5 text gate hid=%p flag40=%u code=%u",
+                      hid, (unsigned)saved, code);
+            log_line(line);
+        }
+        hid[0x40] = 0;
+    } else if (logged < 6) {
+        ++logged;
+        log_line("1.1.5 text gate: HID controller not found");
+    }
+    mc115_post_char(code);
+    if (hid) hid[0x40] = saved;
+}
+
+/* Enter arrives as a carriage return. The chat field sends the line only when
+ * it is given a line feed: that is the one-byte string the keyboard splitter
+ * (sub_513bdc) turns into the same text item as the on-screen send button.
+ * A carriage return is queued as an ordinary character and the field crashes. */
+static void mc115_submit_newline(void)
+{
+    typedef void (*Mc115NewlineFn)(void *, const char *);
+    static const BYTE expected[] = { 0x2d, 0xe9, 0xf0, 0x4f, 0x0d, 0xf1, 0x1c, 0x0b };
+    BYTE *hid = mc115_hid_controller();
+    BYTE *code;
+    static unsigned logged;
+
+    if (!hid || !game_image) {
+        if (logged < 4) {
+            ++logged;
+            log_line("1.1.5 enter: HID controller not found");
+        }
+        return;
+    }
+    code = game_image + 0x00513BDCu;
+    if (memcmp(code, expected, sizeof(expected)) != 0) {
+        log_line("1.1.5 enter: newline prologue mismatch");
+        return;
+    }
+    __try {
+        ((Mc115NewlineFn)ARM32_THUMB_FUNCTION(code))(hid, "\n");
+        if (logged < 4) {
+            ++logged;
+            log_line("1.1.5 enter submitted as a newline");
+        }
+    } __except (1) {
+        log_line("1.1.5 enter newline faulted");
+    }
+}
+#endif
+
 static void handle_win32_key(WPARAM virtual_key, BOOL pressed)
 {
     BYTE key;
+#ifdef WIN32CRAFT_ARM32
+    if (host_is_115) {
+        if (virtual_key == 0 || virtual_key > 0xff) return;
+        key = (BYTE)virtual_key;
+        if (pressed) {
+            /* Backspace is delivered as text by the KeyDown lambda, before the
+             * game's own held-key filter. Windows autorepeat has to reach it
+             * or a held Backspace deletes only one character. */
+            if (win32_key_down[key] && key != 0x08) return;
+            win32_key_down[key] = 1;
+            if (key == 0x1b) mc115_request_pointer_mode(2);
+            else if (key == 'W' || key == 'A' || key == 'S' || key == 'D' ||
+                     key == 0x25 || key == 0x26 || key == 0x27 || key == 0x28)
+                mc115_request_pointer_mode(1);
+        } else {
+            win32_key_down[key] = 0;
+        }
+        if (pressed && key == 0x08)
+            mc115_post_text_key((UINT)virtual_key, TRUE);
+        else
+            mc115_post_key((UINT)virtual_key, pressed);
+        return;
+    }
+#endif
     if (!input_events_enabled || virtual_key == 0 || virtual_key > 0xff) {
         return;
     }
@@ -20245,6 +21597,16 @@ static void handle_win32_character(WPARAM value)
 {
     WORD unit = (WORD)value;
 
+#ifdef WIN32CRAFT_ARM32
+    if (host_is_115) {
+        if (unit == 0x0d || unit == 0x0a) {
+            mc115_submit_newline();
+            return;
+        }
+        if (unit) mc115_post_text_char(unit);
+        return;
+    }
+#endif
     /*
      * Minecraft 0.15.10 uses a separate XAML TextBox KeyDown callback for
      * submission.  The HWND replacement invokes ChatScreen directly, while
@@ -20300,6 +21662,10 @@ static void queue_pointer_position(LPARAM lparam)
         x -= center_x;
         y -= center_y;
         if (x || y) {
+#ifdef WIN32CRAFT_ARM32
+            if (host_is_115) mc115_post_mouse_delta(x, y);
+            else
+#endif
             queue_mouse_event(x, y, 1, 0, 0);
             center_mouse_cursor(game_window);
         }
@@ -22554,6 +23920,14 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
         if (!((DWORD)lparam & (1u << 30))) arm32_input_note_key(wparam);   /* first press only: a keyboard is in use */
 #endif
         if (wparam == 0x1b && !((DWORD)lparam & (1u << 30))) {
+#ifdef WIN32CRAFT_ARM32
+            /* 1.1.5 ARM sets host_is_128 as well, and the 1.2.8 world test
+             * stays false, so every Escape armed a quit-on-next-click.  The
+             * game's own pause menu handles leaving a world. */
+            if (host_is_115)
+                pending_main_menu_exit_confirmation = FALSE;
+            else
+#endif
             pending_main_menu_exit_confirmation =
                 host_is_128 ? !client_world_active_128()
                             : (host_is_115 && !host_relative_requested);
@@ -22612,7 +23986,19 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
         delta = (SHORT)HIWORD(wparam);
         if (delta > 127) delta = 127;
         if (delta < -128) delta = -128;
-        queue_mouse_event(0, 0, 0, 4, (BYTE)(CHAR)delta);
+        {
+            int wheel_x = 0;
+            int wheel_y = 0;
+            if (host_is_115) {
+                POINT cursor;
+                cursor.x = (SHORT)LOWORD(lparam);
+                cursor.y = (SHORT)HIWORD(lparam);
+                ScreenToClient(window, &cursor);
+                wheel_x = cursor.x;
+                wheel_y = cursor.y;
+            }
+            queue_mouse_event(wheel_x, wheel_y, 0, 4, (BYTE)(CHAR)delta);
+        }
         return 0;
     }
     case WM_KILLFOCUS:
@@ -22687,6 +24073,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
     case WM_MOUSEMOVE:
 #ifdef WIN32CRAFT_ARM32
         if (arm32_legacy_mouse_filter(window, message, lparam)) return 0;
+        if (host_is_115 && !mouse_capture_active) {
+            mc115_pointer_from_mouse(0, (short)LOWORD(lparam), (short)HIWORD(lparam),
+                                     mc115_pointer_left, 2, 1);
+        }
 #endif
         queue_pointer_position(lparam);
         return 0;
@@ -22721,23 +24111,23 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
             if (GetClientRect(window, &client)) {
                 int width = client.right - client.left;
                 int height = client.bottom - client.top;
-                if (host_is_128) {
-                    confirm = x >= width * 35 / 100 &&
-                        x <= width * 65 / 100 &&
-                        y >= height * 54 / 100 &&
-                        y <= height * 65 / 100;
-                } else if (host_is_115) {
+                if (host_is_115) {
                     confirm = x >= width * 35 / 100 &&
                         x <= width * 50 / 100 &&
                         y >= height * 62 / 100 &&
                         y <= height * 72 / 100;
+                } else if (host_is_128) {
+                    confirm = x >= width * 35 / 100 &&
+                        x <= width * 65 / 100 &&
+                        y >= height * 54 / 100 &&
+                        y <= height * 65 / 100;
                 }
             }
             pending_main_menu_exit_confirmation = FALSE;
             if (confirm) {
-                log_line(host_is_128
-                    ? "1.2.8 main-menu exit confirmed; closing HWND"
-                    : "1.1.5 main-menu exit confirmed; closing HWND");
+                log_line(host_is_115
+                    ? "1.1.5 main-menu exit confirmed; closing HWND"
+                    : "1.2.8 main-menu exit confirmed; closing HWND");
                 PostMessageW(window, WM_CLOSE, 0, 0);
                 return 0;
             }
@@ -22844,6 +24234,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message,
 #define ARM32_PE_MACHINE_ARMNT            0x01c4u
 #define ARM32_PE32_MAGIC                  0x010bu
 #define ARM32_BOOT_OPEN_ALWAYS            4U
+
+/* Set by arm32_boot_identify_image when SizeOfImage is the patched 1.1.5 image. */
+static BOOL arm32_image_is_115;
 
 /* Win32 calls the shared compat header does not declare (identical to the SDK prototypes) */
 extern DWORD WINAPI GetTickCount(void);
@@ -23314,14 +24707,22 @@ static int arm32_boot_identify_image(BYTE *image)
         log_line(line);
         return ARM32_BOOT_BAD_PE_HEADER;
     }
+    if (size_of_image == IMAGE_SIZE_115_ARM_PATCHED) {
+        log_line("image identification: patched Minecraft 1.1.5 ARM32 exe (machine 0x01C4, SizeOfImage 0x0134B000)");
+        arm32_image_is_115 = TRUE;
+        return 0;
+    }
     if (size_of_image != IMAGE_SIZE_128_ARM_PATCHED) {
-        wsprintfA(line, "image identification FAILED: SizeOfImage %08lx, expected %08lx (patched ARM32 1.2.8 exe).%s",
+        const char *hint = " Unknown Minecraft build.";
+        if (size_of_image == IMAGE_SIZE_128_ARM_STOCK)
+            hint = " 0x01730000 is the stock 1.2.8 exe: the ARM patcher was not applied.";
+        else if (size_of_image == IMAGE_SIZE_128_ARM_FALLBACK_SECTION)
+            hint = " 0x01732000 is the patcher's .d3tr fallback layout: add it to the gate.";
+        else if (size_of_image == IMAGE_SIZE_115_ARM_STOCK)
+            hint = " 0x0134A000 is the stock 1.1.5 exe: tools/1.1.5-arm32-patcher.py was not applied.";
+        wsprintfA(line, "image identification FAILED: SizeOfImage %08lx, expected %08lx (patched ARM32 1.2.8) or %08lx (patched ARM32 1.1.5).%s",
                   (unsigned long)size_of_image, (unsigned long)IMAGE_SIZE_128_ARM_PATCHED,
-                  size_of_image == IMAGE_SIZE_128_ARM_STOCK
-                      ? " 0x01730000 is the stock exe: the ARM patcher was not applied."
-                      : (size_of_image == IMAGE_SIZE_128_ARM_FALLBACK_SECTION
-                             ? " 0x01732000 is the patcher's .d3tr fallback layout: add it to the gate."
-                             : " Unknown Minecraft build."));
+                  (unsigned long)IMAGE_SIZE_115_ARM_PATCHED, hint);
         log_line(line);
         return ARM32_BOOT_BAD_IMAGE_SIZE;
     }
@@ -23481,6 +24882,389 @@ static void arm32_boot_log_startup_summary(BYTE *image)
 /* Minecraft PE 0.10.4.40 (WP8.1 XAML) host: toolkit, five units and x104_bootstrap (arm32/v0_10_4/HOST_DESIGN.md) */
 #include "win32_host_arm32_0104.inl"
 
+/* AppMainXaml::frame (0x481070) returns immediately while byte +0x10 is clear, then
+ * calls MinecraftGame vtable slots 20 and 24. Resize (0x481110) is the x86
+ * RVA_115_APP_MAIN_RESIZE equivalent: r0=AppMain, r1=IUIElement size source, r2 unused
+ * when the platform callback at +0x264 is null. The DPI object at 0x01202AF8 supplies
+ * the two scale floats resize copies onto the platform. */
+#define RVA_115_ARM_FRAME          0x00481070u
+#define RVA_115_ARM_RESIZE         0x00481110u
+#define RVA_115_ARM_PLATFORM_TICK  0x004830ACu
+#define RVA_115_ARM_DPI_GLOBAL     0x01202AF8u
+
+/* The first frame presents through the pointer at graphics+0x100 (IDXGISwapChain::Present,
+ * slot 8). Device creation never stores that pointer, so plant an HWND chain there. */
+static void mc115_install_swapchain(void)
+{
+    void **root_slot;
+    void *root;
+    void *gfx;
+    void **chain_slot;
+    void *chain = NULL;
+    RECT client;
+    Mc115SwapDesc desc;
+    HRESULT result = E_FAIL;
+    unsigned attempt;
+    char line[220];
+
+    if (!game_image || !mc115_d3d_device || !mc115_dxgi_factory || !mc115_orig_for_hwnd || !game_window) {
+        log_line("1.1.5 swap chain install skipped");
+        return;
+    }
+    root_slot = (void **)(game_image + 0x01202AF0u);
+    if (IsBadReadPtr(root_slot, sizeof(void *)) || !*root_slot ||
+        IsBadReadPtr((BYTE *)*root_slot + 0xac, sizeof(void *))) {
+        log_line("1.1.5 graphics root is unreadable");
+        return;
+    }
+    root = *root_slot;
+    gfx = *(void **)((BYTE *)root + 0xac);
+    if (!gfx || IsBadReadPtr((BYTE *)gfx + 0x114, sizeof(void *))) {
+        log_line("1.1.5 graphics object is unreadable");
+        return;
+    }
+    chain_slot = (void **)((BYTE *)gfx + 0x100);
+    wsprintfA(line, "1.1.5 graphics %p device-field %p chain-field %p",
+              gfx, *(void **)((BYTE *)gfx + 0x110), *chain_slot);
+    log_line(line);
+    if (*chain_slot) return;
+
+    ZeroMemory(&desc, sizeof(desc));
+    if (!GetClientRect(game_window, &client) || client.right <= client.left || client.bottom <= client.top) {
+        client.left = 0;
+        client.top = 0;
+        client.right = 900;
+        client.bottom = 482;
+    }
+    desc.Width = (UINT)(client.right - client.left);
+    desc.Height = (UINT)(client.bottom - client.top);
+    desc.SampleCount = 1;
+    desc.BufferUsage = 0x20u;
+    desc.BufferCount = 1;
+    desc.Format = 87u;
+    for (attempt = 0; attempt < 3 && !chain; ++attempt) {
+        if (attempt == 1) desc.Format = 28u;
+        if (attempt == 2) {
+            desc.Format = 87u;
+            desc.BufferCount = 2;
+            desc.SwapEffect = 3u;
+        }
+        chain = NULL;
+        result = mc115_orig_for_hwnd(mc115_dxgi_factory, mc115_d3d_device, game_window,
+                                     &desc, NULL, NULL, &chain);
+        wsprintfA(line, "1.1.5 host CreateSwapChainForHwnd attempt %u hr=%08lx chain=%p %ux%u fmt=%u",
+                  attempt, (unsigned long)result, chain, desc.Width, desc.Height, desc.Format);
+        log_line(line);
+        if (FAILED(result)) chain = NULL;
+    }
+    if (!chain) return;
+    mc115_watch_present(chain);
+    *chain_slot = chain;
+    mc115_hwnd_chain = chain;
+    log_line("1.1.5 planted the HWND swap chain into the graphics object");
+    {
+        static const GUID texture_iid = {
+            0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}
+        };
+        typedef HRESULT (WINAPI *GetBufferFn)(void *, UINT, const GUID *, void **);
+        typedef HRESULT (WINAPI *CreateTexFn)(void *, const UINT *, const void *, void **);
+        typedef HRESULT (WINAPI *CreateViewFn)(void *, void *, const void *, void **);
+        typedef ULONG (WINAPI *RelFn)(void *);
+        void **chain_vt = *(void ***)chain;
+        void **device_vt = *(void ***)mc115_d3d_device;
+        void *back = NULL;
+        void *rtv = NULL;
+        void *depth = NULL;
+        void *dsv = NULL;
+        UINT depth_desc[11];
+        HRESULT view_hr;
+
+        if (!chain_vt || !device_vt) return;
+        view_hr = ((GetBufferFn)chain_vt[9])(chain, 0, &texture_iid, &back);
+        if (SUCCEEDED(view_hr) && back) {
+            view_hr = ((CreateViewFn)device_vt[9])(mc115_d3d_device, back, NULL, &rtv);
+            ((RelFn)(*(void ***)back)[2])(back);
+        }
+        ZeroMemory(depth_desc, sizeof(depth_desc));
+        depth_desc[0] = desc.Width;
+        depth_desc[1] = desc.Height;
+        depth_desc[2] = 1;
+        depth_desc[3] = 1;
+        depth_desc[4] = 45u;   /* DXGI_FORMAT_D24_UNORM_S8_UINT */
+        depth_desc[5] = 1;
+        depth_desc[8] = 0x40u; /* D3D11_BIND_DEPTH_STENCIL */
+        view_hr = ((CreateTexFn)device_vt[5])(mc115_d3d_device, depth_desc, NULL, &depth);
+        if (SUCCEEDED(view_hr) && depth) {
+            view_hr = ((CreateViewFn)device_vt[10])(mc115_d3d_device, depth, NULL, &dsv);
+            ((RelFn)(*(void ***)depth)[2])(depth);
+        }
+        if (rtv) *(void **)((BYTE *)gfx + 0x114) = rtv;
+        if (dsv) *(void **)((BYTE *)gfx + 0x11c) = dsv;
+        wsprintfA(line, "1.1.5 render views rtv=%p dsv=%p", rtv, dsv);
+        log_line(line);
+    }
+}
+
+static UINT mc115_ui_width;
+static UINT mc115_ui_height;
+
+/* 1.2.8's resize_game_window owns a different swap chain and returns before
+ * touching 1.1.5. A fullscreen window was therefore stretched over the old
+ * buffer, and the title buttons followed that stretched picture. Rebuild the
+ * 1.1.5 chain and tell AppMain the new client size. */
+static void mc115_sync_client_size(HWND window)
+{
+    typedef HRESULT (WINAPI *ResizeFn)(void *, UINT, UINT, UINT, UINT, UINT);
+    typedef HRESULT (WINAPI *GetBufferFn)(void *, UINT, const GUID *, void **);
+    typedef HRESULT (WINAPI *CreateTexFn)(void *, const UINT *, const void *, void **);
+    typedef HRESULT (WINAPI *CreateViewFn)(void *, void *, const void *, void **);
+    typedef ULONG (WINAPI *RelFn)(void *);
+    static const GUID texture_iid = {
+        0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}
+    };
+    static const BYTE resize_bytes[] = { 0x2d, 0xe9, 0xf0, 0x4f, 0x0d, 0xf1, 0x1c, 0x0b };
+    static UINT failed_width;
+    static UINT failed_height;
+    RECT client;
+    UINT width;
+    UINT height;
+    UINT view_width;
+    UINT view_height;
+    void **root_slot;
+    void *root;
+    void *gfx;
+    void **chain_vt;
+    void **device_vt;
+    void *back = NULL;
+    void *rtv = NULL;
+    void *depth = NULL;
+    void *dsv = NULL;
+    UINT depth_desc[11];
+    HRESULT result;
+    HRESULT resized;
+    char line[160];
+
+    if (!window || !mc115_hwnd_chain || !mc115_d3d_device || !game_image) return;
+    if (!GetClientRect(window, &client)) return;
+    width = (UINT)(client.right - client.left);
+    height = (UINT)(client.bottom - client.top);
+    if (!width || !height || (width == mc115_ui_width && height == mc115_ui_height)) return;
+    if (width == failed_width && height == failed_height) return;
+
+    root_slot = (void **)(game_image + 0x01202AF0u);
+    if (IsBadReadPtr(root_slot, sizeof(void *)) || !*root_slot ||
+        IsBadReadPtr((BYTE *)*root_slot + 0xac, sizeof(void *))) return;
+    root = *root_slot;
+    gfx = *(void **)((BYTE *)root + 0xac);
+    if (!gfx || IsBadReadPtr((BYTE *)gfx + 0x120, sizeof(void *))) return;
+    chain_vt = *(void ***)mc115_hwnd_chain;
+    device_vt = *(void ***)mc115_d3d_device;
+    if (!chain_vt || !device_vt) return;
+
+    /* The context still holds the old views. DXGI refuses ResizeBuffers until
+     * that reference is dropped. */
+    if (!IsBadReadPtr(device_vt + 40, sizeof(void *)) && device_vt[40]) {
+        typedef void (WINAPI *GetCtxFn)(void *, void **);
+        typedef void (WINAPI *UnbindFn)(void *, UINT, void *const *, void *);
+        typedef ULONG (WINAPI *RelFn)(void *);
+        void *context = NULL;
+        ((GetCtxFn)device_vt[40])(mc115_d3d_device, &context);
+        if (context) {
+            ((UnbindFn)(*(void ***)context)[29])(context, 0, NULL, NULL);
+            ((RelFn)(*(void ***)context)[2])(context);
+        }
+    }
+    if (*(void **)((BYTE *)gfx + 0x114)) {
+        ((RelFn)(*(void ***)*(void **)((BYTE *)gfx + 0x114))[2])(*(void **)((BYTE *)gfx + 0x114));
+        *(void **)((BYTE *)gfx + 0x114) = NULL;
+    }
+    if (*(void **)((BYTE *)gfx + 0x11c)) {
+        ((RelFn)(*(void ***)*(void **)((BYTE *)gfx + 0x11c))[2])(*(void **)((BYTE *)gfx + 0x11c));
+        *(void **)((BYTE *)gfx + 0x11c) = NULL;
+    }
+    resized = ((ResizeFn)chain_vt[13])(mc115_hwnd_chain, 0, width, height, 0, 0);
+    wsprintfA(line, "1.1.5 resize %ux%u -> %ux%u ResizeBuffers hr=%08lx",
+              mc115_ui_width, mc115_ui_height, width, height, (unsigned long)resized);
+    log_line(line);
+    view_width = width;
+    view_height = height;
+    if (FAILED(resized)) {
+        /* The old buffer is unchanged. Put its views back and remember this
+         * client size so the next frames do not release them again. */
+        failed_width = width;
+        failed_height = height;
+        view_width = mc115_ui_width;
+        view_height = mc115_ui_height;
+    } else {
+        failed_width = 0;
+        failed_height = 0;
+    }
+
+    result = ((GetBufferFn)chain_vt[9])(mc115_hwnd_chain, 0, &texture_iid, &back);
+    if (SUCCEEDED(result) && back) {
+        result = ((CreateViewFn)device_vt[9])(mc115_d3d_device, back, NULL, &rtv);
+        ((RelFn)(*(void ***)back)[2])(back);
+    }
+    ZeroMemory(depth_desc, sizeof(depth_desc));
+    depth_desc[0] = view_width;
+    depth_desc[1] = view_height;
+    depth_desc[2] = 1;
+    depth_desc[3] = 1;
+    depth_desc[4] = 45u;
+    depth_desc[5] = 1;
+    depth_desc[8] = 0x40u;
+    result = ((CreateTexFn)device_vt[5])(mc115_d3d_device, depth_desc, NULL, &depth);
+    if (SUCCEEDED(result) && depth) {
+        result = ((CreateViewFn)device_vt[10])(mc115_d3d_device, depth, NULL, &dsv);
+        ((RelFn)(*(void ***)depth)[2])(depth);
+    }
+    if (rtv) *(void **)((BYTE *)gfx + 0x114) = rtv;
+    if (dsv) *(void **)((BYTE *)gfx + 0x11c) = dsv;
+    if (FAILED(resized)) return;
+    if (!memcmp(game_image + RVA_115_ARM_RESIZE, resize_bytes, sizeof(resize_bytes))) {
+        ((void (*)(void *, void *, void *))ARM32_THUMB_FUNCTION(game_image + RVA_115_ARM_RESIZE))(
+            game_app_main, &xaml_size_source, NULL);
+        log_line("1.1.5 AppMain resize applied to the new client");
+    }
+    mc115_ui_width = width;
+    mc115_ui_height = height;
+}
+
+static int arm32_boot_run_loop_115(HWND window)
+{
+    typedef void (*Mc115ResizeFn)(void *app, void *source, void *third);
+    typedef int (*Mc115FrameFn)(void *app);
+    typedef void (*Mc115TickFn)(void *platform);
+    static const BYTE frame_bytes[] = { 0x2d, 0xe9, 0x90, 0x48, 0x0d, 0xf1, 0x08, 0x0b };
+    static const BYTE resize_bytes[] = { 0x2d, 0xe9, 0xf0, 0x4f, 0x0d, 0xf1, 0x1c, 0x0b };
+    static struct {
+        BYTE pad[0x24];
+        float x;
+        float y;
+    } dpi_holder;
+    MSG message;
+    DWORD loop_start = GetTickCount();
+    BOOL sized = FALSE;
+    char line[240];
+
+    log_line("Minecraft 1.1.5 message loop entered");
+    arm32_boot_step("1.1.5 frame loop");
+    for (;;) {
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+            if (message.message == WM_QUIT) {
+                wsprintfA(line, "1.1.5 message loop ended (WM_QUIT, wParam=%d) after %ld frames, %lu ms",
+                          (int)message.wParam, (long)arm32_boot_frames_done,
+                          (unsigned long)(GetTickCount() - loop_start));
+                log_line(line);
+                return (int)message.wParam;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        /* Same touch delivery as the 1.2.8 loop: a finger is queued on
+         * WM_POINTER and the move is flushed here, one contact per frame. */
+        arm32_input_frame();
+        /* The world posts look/menu through HID+0x44. Apply it before the
+         * capture update so a real mouse locks on this frame. */
+        mc115_apply_pointer_command();
+        /* Mouse grab, cursor hide and the pause-menu release are posted to
+         * CoreDispatcher.RunAsync.  The 1.2.8 loop drains that queue; this
+         * loop has to as well, or the look callback never runs. */
+        drain_dispatcher_queue();
+        update_mouse_capture(window);
+        if (game_app_main && game_image &&
+            !IsBadReadPtr((BYTE *)game_app_main + 0x14, 1)) {
+            BYTE *app = (BYTE *)game_app_main;
+            void *platform = *(void **)(app + 4);
+#ifndef NDEBUG
+            LONG frame = InterlockedIncrement(&arm32_boot_frames_started);
+            DWORD frame_start = GetTickCount();
+#else
+            const LONG frame = 4; /* skip first-three-frame tracing */
+#endif
+            LONG presents_before = mc115_present_count;
+
+            if (!sized) {
+                void **dpi_slot = (void **)(game_image + RVA_115_ARM_DPI_GLOBAL);
+                BYTE *resize_code = game_image + RVA_115_ARM_RESIZE;
+                sized = TRUE;
+                if (platform && !IsBadReadPtr(platform, 0x10))
+                    *((BYTE *)platform + 8) = 1;
+                app[0x10] = 1;
+                if (!IsBadReadPtr(dpi_slot, sizeof(void *))) {
+                    ULONG_PTR dpi_rva = *dpi_slot
+                        ? (ULONG_PTR)*dpi_slot - (ULONG_PTR)game_image : 0;
+                    if (!*dpi_slot || dpi_rva < 0x00A66000u || IsBadReadPtr(*dpi_slot, 0x30)) {
+                        dpi_holder.x = 1.0f;
+                        dpi_holder.y = 1.0f;
+                        *dpi_slot = &dpi_holder;
+                        log_line("1.1.5 DPI global was not a live object; installed a 1.0 scale holder");
+                    }
+                }
+                if (!memcmp(resize_code, resize_bytes, sizeof(resize_bytes))) {
+                    log_line("1.1.5 AppMain resize begin");
+                    ((Mc115ResizeFn)ARM32_THUMB_FUNCTION(resize_code))(
+                        game_app_main, &xaml_size_source, NULL);
+                    log_line("1.1.5 AppMain resize returned");
+                } else {
+                    log_line("1.1.5 AppMain resize prologue mismatch; size not applied");
+                }
+                if (platform && !IsBadReadPtr((BYTE *)platform + 0x210, 1)) {
+                    wsprintfA(line, "1.1.5 platform size %ld x %ld scale-bits %08lx %08lx",
+                              (long)*(int *)((BYTE *)platform + 0x1f8),
+                              (long)*(int *)((BYTE *)platform + 0x1fc),
+                              (unsigned long)*(unsigned *)((BYTE *)platform + 0x204),
+                              (unsigned long)*(unsigned *)((BYTE *)platform + 0x208));
+                    log_line(line);
+                }
+                mc115_install_swapchain();
+                {
+                    RECT client;
+                    if (GetClientRect(window, &client)) {
+                        mc115_ui_width = (UINT)(client.right - client.left);
+                        mc115_ui_height = (UINT)(client.bottom - client.top);
+                    }
+                }
+            } else {
+                mc115_sync_client_size(window);
+            }
+            if (platform && !IsBadReadPtr((BYTE *)platform + 0x280, 1)) {
+                void *callable = *(void **)((BYTE *)platform + 0x278);
+                if (callable && !IsBadReadPtr((BYTE *)callable + 0x70, 1) &&
+                    *(void **)((BYTE *)callable + 0x6c) &&
+                    !memcmp(game_image + RVA_115_ARM_PLATFORM_TICK, "\x2d\xe9\xf0\x49", 4)) {
+                    ((Mc115TickFn)ARM32_THUMB_FUNCTION(game_image + RVA_115_ARM_PLATFORM_TICK))(platform);
+                }
+            }
+            if (!memcmp(game_image + RVA_115_ARM_FRAME, frame_bytes, sizeof(frame_bytes))) {
+                int frame_result;
+                if (frame <= 3) log_line("1.1.5 AppMain frame begin");
+                frame_result = ((Mc115FrameFn)ARM32_THUMB_FUNCTION(game_image + RVA_115_ARM_FRAME))(game_app_main);
+                if (frame <= 3) {
+                    wsprintfA(line, "1.1.5 AppMain frame returned %d", frame_result);
+                    log_line(line);
+                }
+            } else if (frame == 1) {
+                log_line("1.1.5 AppMain frame prologue mismatch");
+            }
+            if (mc115_present_count == presents_before && mc115_hwnd_chain && mc115_orig_present) {
+                HRESULT presented = mc115_orig_present(mc115_hwnd_chain, 1, 0);
+                if (frame <= 3) log_hresult("1.1.5 host Present", presented);
+            }
+#ifndef NDEBUG
+            InterlockedIncrement(&arm32_boot_frames_done);
+            arm32_boot_note_frame(frame, loop_start, GetTickCount() - frame_start);
+#endif
+        }
+#ifndef NDEBUG
+        InterlockedIncrement(&arm32_boot_loop_passes);
+        InterlockedIncrement(&arm32_boot_progress);
+#endif
+        Sleep(0);
+        (void)window;
+    }
+}
+
 int WINAPI Win32Bootstrap(void)
 {
     WNDCLASSEXW klass;
@@ -23517,11 +25301,20 @@ int WINAPI Win32Bootstrap(void)
     code = arm32_boot_identify_image(image);
     if (code) return arm32_boot_fail(code, "image identification");
 
+    if (arm32_image_is_115) {
+        /* Shared WinRT fakes stay on host_is_128. Game factories are the 1.1.5 ones (facts mc115). */
+        host_is_115 = TRUE;
+        host_is_128 = TRUE;
+        host_is_116 = FALSE;
+        host_is_windows7 = FALSE;
+        log_line("host flags: host_is_128=1 host_is_115=1 host_is_116=0 host_is_windows7=0 (Minecraft 1.1.5 ARM32)");
+    } else {
     host_is_128 = TRUE;
     host_is_115 = FALSE;
     host_is_116 = FALSE;
     host_is_windows7 = FALSE;   /* GetVersion is never 6.1 for the 6.2 ARM exe; no Windows 7 branch is used on ARM */
     log_line("host flags: host_is_128=1 host_is_115=0 host_is_116=0 host_is_windows7=0");
+    }
 
     arm32_boot_step("host options");
     Win32CraftParseHostOptions();
@@ -23566,6 +25359,7 @@ int WINAPI Win32Bootstrap(void)
     }
     log_line("IAT hooks installed");
     arm32_log_module_inventory();
+    if (!arm32_image_is_115) {
     arm32_boot_step("platform fixes");
     if (!install_arm32_platform_fixes(image)) {
         return arm32_boot_fail(ARM32_BOOT_PLATFORM_FIXES_FAILED, "install_arm32_platform_fixes returned FALSE");
@@ -23593,6 +25387,9 @@ int WINAPI Win32Bootstrap(void)
         log_line("client-state hook installed");
     }
     log_line("Win32Craft 1.2.8 ARM32 mode active");
+    } else {
+        log_line("Minecraft 1.1.5 ARM32: 1.2.8 code patches skipped");
+    }
 
     arm32_boot_step("window class");
     ZeroMemory(&klass, sizeof(klass));
@@ -23602,14 +25399,14 @@ int WINAPI Win32Bootstrap(void)
     klass.hInstance = instance;
     klass.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     klass.hbrBackground = (HBRUSH)(ULONG_PTR)(COLOR_WINDOWTEXT + 1);
-    klass.lpszClassName = L"MCPE128Win32";
+    klass.lpszClassName = arm32_image_is_115 ? L"MCPE115Win32" : L"MCPE128Win32";
     if (!RegisterClassExW(&klass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         wsprintfA(line, "RegisterClassExW failed, GetLastError=%lu", (unsigned long)GetLastError());
         return arm32_boot_fail(ARM32_BOOT_REGISTER_CLASS_FAILED, line);
     }
     arm32_boot_step("create window");
     window = CreateWindowExW(
-        0, klass.lpszClassName, L"Win32Craft 1.2.8",
+        0, klass.lpszClassName, arm32_image_is_115 ? L"Win32Craft 1.1.5" : L"Win32Craft 1.2.8",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, 1280, 720,
         NULL, NULL, instance, NULL);
@@ -23626,6 +25423,23 @@ int WINAPI Win32Bootstrap(void)
         wsprintfA(line, "HWND created: %p", (void *)window);
     }
     log_line(line);
+    if (arm32_image_is_115) {
+        arm32_boot_step("initialize_game_app_115");
+        if (!initialize_game_app_115(image)) {
+            return arm32_boot_fail(ARM32_BOOT_APPMAIN_FAILED, "initialize_game_app_115 returned FALSE");
+        }
+        log_line("Minecraft 1.1.5 AppMainXaml bootstrap ok");
+        /* 1.2.8 attaches touch here.  Without it the 1.1.5 window leaves
+         * WM_POINTER to DefWindowProc, so a finger arrives as a mouse and the
+         * game never builds a MultitouchItem or shows the touch controls. */
+        arm32_input_attach_window(window);
+        code = arm32_boot_run_loop_115(window);
+        arm32_boot_watchdog_stop = 1;
+        wsprintfA(line, "Win32Bootstrap returning %d", code);
+        log_line(line);
+        arm32_boot_start_exit_guard(code);
+        return code;
+    }
     arm32_boot_step("touch input attach");
     arm32_input_attach_window(window);
 

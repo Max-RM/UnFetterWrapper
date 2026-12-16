@@ -26,6 +26,7 @@ WindowsCompareStringOrdinal
 WindowsDuplicateString
 WindowsCreateStringReference
 WindowsGetStringRawBuffer
+WindowsGetStringLen
 WindowsConcatString
 ; ---- extras: needed if fmod_ARM.dll's WinRT descriptor is ever repointed here (fmod option B') ----
 RoGetActivationFactory
